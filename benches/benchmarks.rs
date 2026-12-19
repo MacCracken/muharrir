@@ -1,4 +1,5 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 
 // ---------------------------------------------------------------------------
 // Hierarchy benchmarks
@@ -42,10 +43,24 @@ fn bench_flatten_50(c: &mut Criterion) {
     });
 }
 
+fn bench_hierarchy_tree_1000(c: &mut Criterion) {
+    let ids: Vec<u64> = (0..1000).collect();
+    c.bench_function("hierarchy_tree_1000", |b| {
+        b.iter(|| {
+            black_box(muharrir::build_hierarchy(
+                &ids,
+                |id| id.checked_sub(1).map(|n| n / 4),
+                |id| format!("N{id}"),
+            ))
+        });
+    });
+}
+
 criterion_group!(
     hierarchy_benches,
     bench_hierarchy_flat_100,
     bench_hierarchy_deep_20,
+    bench_hierarchy_tree_1000,
     bench_flatten_50
 );
 
@@ -75,28 +90,24 @@ criterion_group!(inspector_benches, bench_property_sheet_build);
 // Expression benchmarks
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "expr")]
 fn bench_eval_arithmetic(c: &mut Criterion) {
     c.bench_function("eval_arithmetic", |b| {
         b.iter(|| black_box(muharrir::eval_f64("1 + 2 * 3")));
     });
 }
 
-#[cfg(feature = "expr")]
 fn bench_eval_complex(c: &mut Criterion) {
     c.bench_function("eval_complex", |b| {
         b.iter(|| black_box(muharrir::eval_f64("sqrt(sin(pi/4)^2 + cos(pi/4)^2)")));
     });
 }
 
-#[cfg(feature = "expr")]
 criterion_group!(expr_benches, bench_eval_arithmetic, bench_eval_complex);
 
 // ---------------------------------------------------------------------------
 // History benchmarks
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "history")]
 fn bench_history_record(c: &mut Criterion) {
     c.bench_function("history_record", |b| {
         let mut h = muharrir::History::new();
@@ -108,7 +119,6 @@ fn bench_history_record(c: &mut Criterion) {
     });
 }
 
-#[cfg(feature = "history")]
 fn bench_history_undo_redo(c: &mut Criterion) {
     let mut h = muharrir::History::new();
     for i in 0..100 {
@@ -126,32 +136,42 @@ fn bench_history_undo_redo(c: &mut Criterion) {
     });
 }
 
-#[cfg(feature = "history")]
+fn bench_history_applied_entries(c: &mut Criterion) {
+    let mut h = muharrir::History::new();
+    for i in 0..100 {
+        h.record(
+            "bench",
+            muharrir::Action::new("a", serde_json::json!({"i": i})),
+        );
+    }
+    c.bench_function("history_applied_entries_100", |b| {
+        b.iter(|| black_box(h.applied_entries().len()));
+    });
+}
+
 criterion_group!(
     history_benches,
     bench_history_record,
-    bench_history_undo_redo
+    bench_history_undo_redo,
+    bench_history_applied_entries
 );
 
 // ---------------------------------------------------------------------------
 // Hardware benchmarks
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "hw")]
 fn bench_hw_detect(c: &mut Criterion) {
     c.bench_function("hw_detect", |b| {
         b.iter(|| black_box(muharrir::HardwareProfile::detect()));
     });
 }
 
-#[cfg(feature = "hw")]
 criterion_group!(hw_benches, bench_hw_detect);
 
 // ---------------------------------------------------------------------------
 // Command benchmarks
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "command")]
 mod command_bench {
     use super::*;
     use muharrir::command::{Command, CommandHistory, CompoundCommand};
@@ -229,7 +249,6 @@ mod command_bench {
     }
 }
 
-#[cfg(feature = "command")]
 criterion_group!(
     command_benches,
     command_bench::bench_command_execute_100,
@@ -242,10 +261,10 @@ criterion_group!(
 // Notification benchmarks
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "notification")]
 mod notification_bench {
     use super::*;
-    use muharrir::notification::{NotificationLog, Severity, Toasts};
+    use muharrir::notification::{NotificationLog, Severity, Toast, Toasts};
+    use std::time::Duration;
 
     pub fn bench_toast_push_gc(c: &mut Criterion) {
         c.bench_function("toast_push_gc_100", |b| {
@@ -254,6 +273,23 @@ mod notification_bench {
                 for _ in 0..100 {
                     toasts.push("benchmark msg", Severity::Info);
                 }
+                toasts.gc();
+                black_box(toasts.len());
+            });
+        });
+    }
+
+    pub fn bench_toast_gc(c: &mut Criterion) {
+        let mut toasts = Toasts::new();
+        for _ in 0..100 {
+            toasts.push_toast(Toast::with_duration(
+                "benchmark msg",
+                Severity::Info,
+                Duration::MAX,
+            ));
+        }
+        c.bench_function("toast_gc_100", |b| {
+            b.iter(|| {
                 toasts.gc();
                 black_box(toasts.len());
             });
@@ -278,7 +314,6 @@ mod notification_bench {
 // Selection benchmarks
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "selection")]
 mod selection_bench {
     use super::*;
     use muharrir::selection::Selection;
@@ -290,6 +325,16 @@ mod selection_bench {
                 for i in 0u64..100 {
                     sel.toggle(i);
                 }
+                black_box(sel.len());
+            });
+        });
+    }
+
+    pub fn bench_selection_select_many(c: &mut Criterion) {
+        c.bench_function("selection_select_many_1000", |b| {
+            let mut sel = Selection::new();
+            b.iter(|| {
+                sel.select_many(0u64..1000);
                 black_box(sel.len());
             });
         });
@@ -309,32 +354,59 @@ mod selection_bench {
     }
 }
 
-#[cfg(feature = "selection")]
 criterion_group!(
     selection_benches,
     selection_bench::bench_selection_toggle_100,
+    selection_bench::bench_selection_select_many,
     selection_bench::bench_selection_contains
 );
 
-#[cfg(feature = "notification")]
 criterion_group!(
     notification_benches,
     notification_bench::bench_toast_push_gc,
+    notification_bench::bench_toast_gc,
     notification_bench::bench_notification_log_push
 );
 
 // ---------------------------------------------------------------------------
-// Main
+// Persistence benchmarks
 // ---------------------------------------------------------------------------
 
-#[cfg(all(
-    feature = "expr",
-    feature = "history",
-    feature = "hw",
-    feature = "command",
-    feature = "notification",
-    feature = "selection"
-))]
+fn bench_recent_add(c: &mut Criterion) {
+    let paths: Vec<std::path::PathBuf> = (0..20)
+        .map(|i| format!("/projects/{i}.proj").into())
+        .collect();
+    c.bench_function("recent_add_20", |b| {
+        b.iter(|| {
+            let mut recent = muharrir::RecentFiles::new();
+            for path in &paths {
+                recent.add(path);
+            }
+            black_box(recent.len());
+        });
+    });
+}
+
+fn bench_prefs(c: &mut Criterion) {
+    let dir = std::env::temp_dir().join("muharrir_bench_prefs");
+    let path = dir.join("prefs.json");
+    let mut prefs = muharrir::RecentFiles::with_max(20);
+    for i in 0..20 {
+        prefs.add(format!("/projects/{i}.proj"));
+    }
+    c.bench_function("prefs_save", |b| {
+        b.iter(|| muharrir::PrefsStore::save(&prefs, &path).unwrap());
+    });
+    // Save here too, so that `prefs_load` can be run on its own.
+    muharrir::PrefsStore::save(&prefs, &path).unwrap();
+    c.bench_function("prefs_load", |b| {
+        b.iter(|| black_box(muharrir::PrefsStore::load::<muharrir::RecentFiles>(&path).unwrap()));
+    });
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+criterion_group!(persistence_benches, bench_recent_add, bench_prefs);
+
 criterion_main!(
     hierarchy_benches,
     inspector_benches,
@@ -343,15 +415,6 @@ criterion_main!(
     hw_benches,
     command_benches,
     notification_benches,
-    selection_benches
+    selection_benches,
+    persistence_benches
 );
-
-#[cfg(not(all(
-    feature = "expr",
-    feature = "history",
-    feature = "hw",
-    feature = "command",
-    feature = "notification",
-    feature = "selection"
-)))]
-criterion_main!(hierarchy_benches, inspector_benches);

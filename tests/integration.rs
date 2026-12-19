@@ -1,20 +1,11 @@
 //! Integration tests for muharrir.
 
-#[cfg(feature = "hierarchy")]
-use muharrir::hierarchy::{build_hierarchy, flatten};
-
-#[cfg(feature = "inspector")]
-use muharrir::inspector::{Property, PropertySheet};
-
-#[cfg(feature = "history")]
-use muharrir::history::{Action, History};
-
-#[cfg(feature = "expr")]
-use muharrir::expr::{eval_f64, eval_or};
-
 #[cfg(all(feature = "inspector", feature = "expr"))]
 #[test]
 fn expr_driven_inspector_field() {
+    use muharrir::expr::eval_f64;
+    use muharrir::inspector::{Property, PropertySheet};
+
     let value = eval_f64("2 * pi").unwrap();
     let mut sheet = PropertySheet::new();
     sheet.push(Property::new("Transform", "x", format!("{value:.2}")));
@@ -24,6 +15,9 @@ fn expr_driven_inspector_field() {
 #[cfg(all(feature = "history", feature = "inspector"))]
 #[test]
 fn history_tracks_property_changes() {
+    use muharrir::history::{Action, History};
+    use muharrir::inspector::{Property, PropertySheet};
+
     let mut history = History::new();
     let mut sheet = PropertySheet::new();
 
@@ -50,6 +44,8 @@ fn history_tracks_property_changes() {
 #[cfg(feature = "hierarchy")]
 #[test]
 fn hierarchy_with_inspector() {
+    use muharrir::hierarchy::{build_hierarchy, flatten};
+
     let parents = std::collections::HashMap::from([(2u64, 1u64), (3, 1)]);
     let tree = build_hierarchy(
         &[1, 2, 3],
@@ -72,6 +68,7 @@ fn hardware_detection_works() {
 #[test]
 fn command_modifies_inspector() {
     use muharrir::command::{Command, CommandHistory};
+    use muharrir::inspector::{Property, PropertySheet};
     use std::convert::Infallible;
 
     #[derive(Debug)]
@@ -132,6 +129,7 @@ fn command_modifies_inspector() {
 #[test]
 fn command_with_audit_trail() {
     use muharrir::command::{Command, CommandHistory};
+    use muharrir::history::{Action, History};
     use std::convert::Infallible;
 
     #[derive(Debug)]
@@ -179,6 +177,9 @@ fn command_with_audit_trail() {
 #[cfg(all(feature = "history", feature = "expr"))]
 #[test]
 fn full_editor_workflow() {
+    use muharrir::expr::{eval_f64, eval_or};
+    use muharrir::history::{Action, History};
+
     let mut history = History::new();
 
     // User types expression into a property field
@@ -249,6 +250,7 @@ fn command_failure_logs_notification() {
 #[cfg(all(feature = "selection", feature = "inspector"))]
 #[test]
 fn selection_drives_inspector() {
+    use muharrir::inspector::{Property, PropertySheet};
     use muharrir::selection::Selection;
 
     // Simulate: select entity, show its properties in inspector

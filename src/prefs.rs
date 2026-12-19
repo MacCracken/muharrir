@@ -2,9 +2,13 @@
 //!
 //! Extracted from shruti's preferences system. Provides [`PrefsStore`] for
 //! loading/saving any `Serialize + Deserialize` type to a JSON file with
-//! proper directory creation and Unix permission hardening.
+//! proper directory creation, atomic replacement and Unix permission hardening.
 
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Errors from preference operations.
 #[derive(Debug, thiserror::Error)]
@@ -20,20 +24,29 @@ pub enum PrefsError {
 
 /// Load/save any serializable preferences type from a JSON file.
 ///
-/// Handles directory creation, pretty-printing, and Unix permission
-/// hardening (0600). Consumers define their own preferences struct
+/// Handles directory creation, pretty-printing, atomic replacement, and Unix
+/// permission hardening (0600). Consumers define their own preferences struct
 /// with `#[derive(Serialize, Deserialize, Default)]` and use this
 /// to persist it.
 ///
-/// # Example (conceptual)
+/// # Example
 ///
-/// ```ignore
+/// ```
+/// use muharrir::{PrefsError, PrefsStore};
+/// use serde::{Deserialize, Serialize};
+///
 /// #[derive(Serialize, Deserialize, Default)]
 /// struct MyPrefs { ui_scale: f32, theme: String }
 ///
-/// let prefs: MyPrefs = PrefsStore::load_or_default(&path);
-/// // ... modify prefs ...
+/// # fn main() -> Result<(), PrefsError> {
+/// let path = std::env::temp_dir().join("muharrir_doc_example.json");
+/// let mut prefs: MyPrefs = PrefsStore::load_or_default(&path);
+/// prefs.theme = "dark".into();
 /// PrefsStore::save(&prefs, &path)?;
+/// # assert_eq!(PrefsStore::load::<MyPrefs>(&path)?.theme, "dark");
+/// # std::fs::remove_file(&path)?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct PrefsStore;
 
@@ -46,72 +59,143 @@ impl PrefsStore {
     ///
     /// Rejects files larger than 1 MiB to prevent excessive memory use.
     pub fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, PrefsError> {
-        let metadata = std::fs::metadata(path)?;
-        if metadata.len() > Self::MAX_FILE_SIZE {
-            return Err(PrefsError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "preferences file too large ({} bytes, max {})",
-                    metadata.len(),
-                    Self::MAX_FILE_SIZE
-                ),
-            )));
-        }
-        let data = std::fs::read_to_string(path)?;
-        let prefs = serde_json::from_str(&data)?;
+        // Bound the read itself: the size reported by the file system is 0 for
+        // devices and pipes, and can change before the read.
+        let mut data = Vec::new();
+        File::open(path)?
+            .take(Self::MAX_FILE_SIZE + 1)
+            .read_to_end(&mut data)?;
+        Self::check_size(data.len())?;
+        let prefs = serde_json::from_slice(&data)?;
         tracing::debug!(path = %path.display(), "preferences loaded");
         Ok(prefs)
     }
 
     /// Save preferences to a JSON file.
     ///
-    /// Creates parent directories if needed. On Unix, sets file
-    /// permissions to 0600 (owner read/write only).
+    /// Creates parent directories if needed. The file is replaced atomically:
+    /// if saving fails or is interrupted, the previous preferences stay intact.
+    /// On Unix the file is only ever readable by its owner (0600). A symlink is
+    /// followed, so the link itself is preserved.
+    ///
+    /// Preferences that serialize to more than 1 MiB are rejected, because
+    /// [`load`](Self::load) would refuse them.
     pub fn save<T: serde::Serialize>(prefs: &T, path: &Path) -> Result<(), PrefsError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let data = serde_json::to_string_pretty(prefs)?;
-        std::fs::write(path, data.as_bytes())?;
+        let data = serde_json::to_vec_pretty(prefs)?;
+        Self::check_size(data.len())?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(path, perms)?;
+        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
         }
+        write_atomic(&target, &data)?;
 
         tracing::debug!(path = %path.display(), "preferences saved");
         Ok(())
     }
 
+    fn check_size(len: usize) -> io::Result<()> {
+        if len as u64 > Self::MAX_FILE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("preferences too large (max {} bytes)", Self::MAX_FILE_SIZE),
+            ));
+        }
+        Ok(())
+    }
+
     /// Load preferences, falling back to `Default` if the file doesn't exist
-    /// or can't be parsed.
+    /// or can't be parsed. Anything but a missing file is logged as a warning,
+    /// since saving the defaults would replace the unreadable preferences.
     pub fn load_or_default<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
         match Self::load(path) {
             Ok(prefs) => prefs,
+            Err(PrefsError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                tracing::debug!(path = %path.display(), "no preferences file, using defaults");
+                T::default()
+            }
             Err(e) => {
-                tracing::debug!(path = %path.display(), error = %e, "using default preferences");
+                tracing::warn!(path = %path.display(), error = %e, "preferences unreadable, using defaults");
                 T::default()
             }
         }
     }
 }
 
-/// Resolve the platform-appropriate config directory for an application.
+/// Write `data` to a private temporary file next to `path`, then rename it
+/// into place, so `path` always holds either the old or the new content.
+fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    // Renaming over a device or directory would replace or fail on it.
+    if fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "preferences path is not a regular file",
+        ));
+    }
+    let (mut file, tmp) = create_temp_beside(path)?;
+    let result = file
+        .write_all(data)
+        // The content must reach the disk before the rename does, or a power
+        // loss could leave an empty file behind.
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn create_temp_beside(path: &Path) -> io::Result<(File, PathBuf)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "preferences path has no file name",
+        )
+    })?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    loop {
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{}-{unique}.tmp", std::process::id()));
+        let tmp = path.with_file_name(tmp_name);
+        match options.open(&tmp) {
+            // Left behind by a crashed process that had the same id.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => return result.map(|file| (file, tmp)),
+        }
+    }
+}
+
+/// Resolve the XDG config directory for an application.
 ///
-/// On Linux: `$XDG_CONFIG_HOME/<app_name>` or `~/.config/<app_name>`
+/// `$XDG_CONFIG_HOME/<app_name>`, or `~/.config/<app_name>` when the variable
+/// is unset, empty or relative (the XDG specification requires ignoring those).
 /// Falls back to `./<app_name>` if no home directory is found.
 #[must_use]
 pub fn config_dir(app_name: &str) -> PathBuf {
-    let base = if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        PathBuf::from(xdg)
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".config")
-    } else {
-        PathBuf::from(".")
-    };
-    base.join(app_name)
+    config_base(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .join(app_name)
+}
+
+fn config_base(xdg_config_home: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    xdg_config_home
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| {
+            home.filter(|dir| !dir.is_empty())
+                .map(|dir| PathBuf::from(dir).join(".config"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[cfg(test)]
@@ -226,5 +310,122 @@ mod tests {
     fn prefs_error_display() {
         let err = PrefsError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
         assert!(err.to_string().contains("io error"));
+    }
+
+    /// Names of the files in `dir`, sorted.
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn failed_save_keeps_previous_file() {
+        struct Unserializable;
+        impl Serialize for Unserializable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("no"))
+            }
+        }
+
+        let dir = std::env::temp_dir().join("muharrir_prefs_test_failed_save");
+        let path = dir.join("prefs.json");
+        PrefsStore::save(&"old", &path).unwrap();
+
+        // Loading would reject this size, so saving must not replace the file.
+        let huge = "x".repeat(2 * 1024 * 1024);
+        assert!(PrefsStore::save(&huge, &path).is_err());
+        assert!(PrefsStore::save(&Unserializable, &path).is_err());
+
+        assert_eq!(PrefsStore::load::<String>(&path).unwrap(), "old");
+        assert_eq!(file_names(&dir), ["prefs.json"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_replaces_file_and_leaves_no_temporaries() {
+        let dir = std::env::temp_dir().join("muharrir_prefs_test_replace");
+        let path = dir.join("prefs.json");
+        PrefsStore::save(&"a longer first value", &path).unwrap();
+        PrefsStore::save(&"second", &path).unwrap();
+        assert_eq!(PrefsStore::load::<String>(&path).unwrap(), "second");
+        assert_eq!(file_names(&dir), ["prefs.json"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn concurrent_saves_never_expose_a_partial_file() {
+        let dir = std::env::temp_dir().join("muharrir_prefs_test_concurrent");
+        let path = dir.join("prefs.json");
+        let value = |n: usize| vec![n; 2000];
+        PrefsStore::save(&value(0), &path).unwrap();
+
+        std::thread::scope(|scope| {
+            for n in 1..=4 {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        PrefsStore::save(&value(n), path).unwrap();
+                    }
+                });
+            }
+            for _ in 0..200 {
+                let loaded: Vec<usize> = PrefsStore::load(&path).unwrap();
+                assert_eq!(loaded, value(loaded[0]));
+            }
+        });
+        assert_eq!(file_names(&dir), ["prefs.json"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_rejects_paths_that_are_not_files() {
+        let dir = std::env::temp_dir().join("muharrir_prefs_test_not_a_file");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(PrefsStore::save(&1, &dir).is_err());
+        assert!(PrefsStore::save(&1, Path::new("/")).is_err());
+        assert!(dir.is_dir());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_symlink() {
+        let dir = std::env::temp_dir().join("muharrir_prefs_test_symlink");
+        fs::remove_dir_all(&dir).ok();
+        let real = dir.join("dotfiles").join("prefs.json");
+        let link = dir.join("prefs.json");
+        PrefsStore::save(&"old", &real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        PrefsStore::save(&"new", &link).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(PrefsStore::load::<String>(&real).unwrap(), "new");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn size_limit_applies_to_special_files() {
+        // The file system reports a size of 0 for this endless device.
+        let err = PrefsStore::load::<String>(Path::new("/dev/zero")).unwrap_err();
+        assert!(err.to_string().contains("too large"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_base_follows_xdg_rules() {
+        let base = |xdg: Option<&str>, home: Option<&str>| {
+            config_base(xdg.map(OsString::from), home.map(OsString::from))
+        };
+        assert_eq!(base(Some("/x"), Some("/h")), Path::new("/x"));
+        for ignored in [None, Some(""), Some("rel/path")] {
+            assert_eq!(base(ignored, Some("/h")), Path::new("/h/.config"));
+        }
+        assert_eq!(base(None, None), Path::new("."));
+        assert_eq!(base(None, Some("")), Path::new("."));
     }
 }

@@ -3,16 +3,21 @@
 //! Combines shruti's apply/reverse command pattern with libro's tamper-evident
 //! audit chain. Each editor action is recorded as a verifiable entry with
 //! cursor-based undo/redo navigation.
+//!
+//! # Branching
+//!
+//! The audit chain is append-only: undoing an action and then recording a new
+//! one never removes the undone entry from the chain. [`History`] therefore
+//! tracks which entries are on the *active branch* separately. Undo, redo and
+//! [`History::applied_entries`] only ever see the active branch, while
+//! [`History::entries`], [`History::page`] and [`History::len`] expose the full
+//! audit trail, abandoned actions included.
 
-#[cfg(feature = "history")]
 use libro::{AuditChain, AuditEntry, EventSeverity};
-#[cfg(feature = "history")]
 use serde_json::Value;
-#[cfg(feature = "history")]
 use std::borrow::Cow;
 
 /// An editor action recorded in the history.
-#[cfg(feature = "history")]
 #[derive(Debug, Clone)]
 pub struct Action {
     /// What kind of action (e.g. "set_position", "add_layer", "set_gain").
@@ -21,7 +26,6 @@ pub struct Action {
     pub details: Value,
 }
 
-#[cfg(feature = "history")]
 impl Action {
     /// Create a new action with a static kind string (zero-allocation fast path).
     #[must_use]
@@ -45,30 +49,37 @@ impl Action {
 }
 
 /// Undo/redo history for any editor.
-#[cfg(feature = "history")]
 pub struct History {
     chain: AuditChain,
-    /// Current position in the history (points past the last applied action).
+    /// Chain indices of the actions on the active branch, oldest first.
+    branch: Vec<usize>,
+    /// Number of applied actions: `branch[..cursor]` is applied,
+    /// `branch[cursor..]` can be redone.
     cursor: usize,
 }
 
-#[cfg(feature = "history")]
 impl History {
     /// Create a new empty history.
     #[must_use]
     pub fn new() -> Self {
         Self {
             chain: AuditChain::new(),
+            branch: Vec::new(),
             cursor: 0,
         }
     }
 
     /// Record a new action. Invalidates the redo stack.
+    ///
+    /// Undone actions leave the active branch but stay in the audit chain.
     pub fn record(&mut self, source: &str, action: Action) {
         let kind_ref: &str = &action.kind;
+        let index = self.chain.len();
         self.chain
             .append(EventSeverity::Info, source, kind_ref, action.details);
-        self.cursor = self.chain.len();
+        self.branch.truncate(self.cursor);
+        self.branch.push(index);
+        self.cursor = self.branch.len();
         tracing::debug!(
             source,
             kind = kind_ref,
@@ -88,17 +99,14 @@ impl History {
     #[must_use]
     #[inline]
     pub fn can_redo(&self) -> bool {
-        self.cursor < self.chain.len()
+        self.cursor < self.branch.len()
     }
 
     /// Move the cursor back one step. Returns the action to undo.
     pub fn undo(&mut self) -> Option<&AuditEntry> {
-        if !self.can_undo() {
-            return None;
-        }
-        self.cursor -= 1;
+        self.cursor = self.cursor.checked_sub(1)?;
         tracing::debug!(cursor = self.cursor, "undo");
-        self.chain.entries().get(self.cursor)
+        self.entry_on_branch(self.cursor)
     }
 
     /// Move the cursor forward one step. Returns the action to redo.
@@ -106,13 +114,18 @@ impl History {
         if !self.can_redo() {
             return None;
         }
-        let entry = self.chain.entries().get(self.cursor);
         self.cursor += 1;
         tracing::debug!(cursor = self.cursor, "redo");
-        entry
+        self.entry_on_branch(self.cursor - 1)
     }
 
-    /// Number of total recorded actions.
+    #[inline]
+    fn entry_on_branch(&self, position: usize) -> Option<&AuditEntry> {
+        self.chain.entries().get(*self.branch.get(position)?)
+    }
+
+    /// Number of total recorded actions, including undone ones that were
+    /// abandoned by recording over them.
     #[must_use]
     #[inline]
     pub fn len(&self) -> usize {
@@ -127,6 +140,9 @@ impl History {
     }
 
     /// Current cursor position (number of applied actions).
+    ///
+    /// Counts positions on the active branch, so it is smaller than
+    /// [`len`](Self::len) once actions have been undone or abandoned.
     #[must_use]
     #[inline]
     pub fn cursor(&self) -> usize {
@@ -139,34 +155,42 @@ impl History {
         self.chain.verify().is_ok()
     }
 
-    /// Get all entries in the chain.
+    /// Get all entries in the chain, including undone and abandoned actions.
     #[must_use]
     pub fn entries(&self) -> &[AuditEntry] {
         self.chain.entries()
     }
 
-    /// Get entries up to the current cursor (the "applied" history).
+    /// Get the currently applied actions, oldest first.
+    ///
+    /// These are not always contiguous in the chain: actions abandoned by
+    /// undoing and then recording are skipped.
     #[must_use]
-    pub fn applied_entries(&self) -> &[AuditEntry] {
-        let len = self.chain.len();
-        &self.chain.entries()[..self.cursor.min(len)]
+    pub fn applied_entries(&self) -> Vec<&AuditEntry> {
+        (0..self.cursor)
+            .filter_map(|position| self.entry_on_branch(position))
+            .collect()
     }
 
-    /// Get a page of entries for display.
+    /// Get a page of the full audit trail for display.
+    ///
+    /// Out-of-range offsets and limits are clamped.
     #[must_use]
     pub fn page(&self, offset: usize, limit: usize) -> &[AuditEntry] {
-        self.chain.page(offset, limit)
+        let entries = self.chain.entries();
+        let start = offset.min(entries.len());
+        let end = start.saturating_add(limit).min(entries.len());
+        &entries[start..end]
     }
 }
 
-#[cfg(feature = "history")]
 impl Default for History {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(all(test, feature = "history"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -304,10 +328,58 @@ mod tests {
         assert_eq!(h.cursor(), 1);
 
         h.record("test", action("d"));
-        // New action is appended to chain but cursor points past it
-        assert_eq!(h.cursor(), h.len());
+        // Only "a" and "d" are applied; "b" and "c" stay in the audit trail.
+        assert_eq!(h.cursor(), 2);
+        assert_eq!(h.len(), 4);
         assert!(!h.can_redo());
         assert!(h.can_undo());
+        assert!(h.verify());
+    }
+
+    #[test]
+    fn undo_after_branching_skips_abandoned_actions() {
+        let mut h = History::new();
+        h.record("test", action("a"));
+        h.record("test", action("b"));
+        h.record("test", action("c"));
+        h.undo();
+        h.undo();
+        h.record("test", action("d"));
+
+        let applied: Vec<_> = h.applied_entries().iter().map(|e| e.action()).collect();
+        assert_eq!(applied, ["a", "d"]);
+
+        // "b" and "c" were already undone and must never be handed out again.
+        assert_eq!(h.undo().unwrap().action(), "d");
+        assert_eq!(h.undo().unwrap().action(), "a");
+        assert!(h.undo().is_none());
+
+        assert_eq!(h.redo().unwrap().action(), "a");
+        assert_eq!(h.redo().unwrap().action(), "d");
+        assert!(h.redo().is_none());
+    }
+
+    #[test]
+    fn record_after_undoing_everything() {
+        let mut h = History::new();
+        h.record("test", action("a"));
+        h.undo();
+        h.record("test", action("b"));
+        assert_eq!(h.cursor(), 1);
+        assert_eq!(h.undo().unwrap().action(), "b");
+        assert!(!h.can_undo());
+        assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn page_clamps_offset_and_limit() {
+        let mut h = History::new();
+        for _ in 0..10 {
+            h.record("test", action("a"));
+        }
+        assert_eq!(h.page(5, usize::MAX).len(), 5);
+        assert!(h.page(10, 1).is_empty());
+        assert!(h.page(usize::MAX, usize::MAX).is_empty());
     }
 
     #[test]

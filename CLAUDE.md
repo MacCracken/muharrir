@@ -6,7 +6,7 @@
 
 - **Type**: Flat library crate (feature-gated modules)
 - **License**: GPL-3.0
-- **MSRV**: 1.89
+- **MSRV**: 1.100
 - **Version**: SemVer 0.D.M pre-1.0
 
 ## Consumers
@@ -24,14 +24,20 @@ muharrir/
 │   ├── inspector.rs    # Property sheet for editor panels [inspector]
 │   ├── history.rs      # Undo/redo via libro audit chain [history]
 │   ├── expr.rs         # Math expression evaluation via abaco [expr]
-│   └── hw.rs           # Hardware detection via ai-hwaccel [hw]
+│   ├── hw.rs           # Hardware detection via ai-hwaccel [hw]
+│   ├── command.rs      # Reversible commands, undo/redo stacks [command]
+│   ├── notification.rs # Toasts and notification log [notification]
+│   ├── selection.rs    # Selection tracking, panel visibility [selection]
+│   ├── dirty.rs        # Unsaved-changes tracking [dirty]
+│   ├── recent.rs       # Recent files list [recent]
+│   └── prefs.rs        # JSON preferences storage [prefs]
 ├── tests/integration.rs
 ├── benches/benchmarks.rs
-└── examples/basic.rs
+└── examples/{basic,command_usage}.rs
 ```
 
 Feature flags: `hierarchy`, `inspector`, `history`, `expr`, `hw`, `command`, `notification`, `selection`, `dirty`, `recent`, `prefs`, `full`.
-Default: `hierarchy`, `inspector`, `history`, `expr`, `hw`.
+Default: all of them.
 
 ## Development Process
 

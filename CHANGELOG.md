@@ -1,9 +1,52 @@
 # Changelog
 
-## [0.23.4] - 2026-03-24
+## [0.24.0] - 2026-12-19
 
-### Added
-- `CommandHistory::push()` — record an already-applied command onto the undo stack without executing it, for cases where the caller applies externally and just needs history tracking.
+P(-1) hardening pass: toolchain and dependency refresh, full audit, repairs.
+
+### Breaking
+- MSRV raised from 1.89 to 1.100.
+- `History::applied_entries()` returns `Vec<&AuditEntry>` instead of `&[AuditEntry]`: applied actions are not contiguous in the chain once an undone action has been recorded over.
+- `History::cursor()` counts applied actions on the active branch. It used to jump to `len()` on every `record()`.
+- `eval_f64()` / `eval_or_parse()` return an error instead of `Ok(NaN)` or `Ok(±inf)`, and reject input longer than `MAX_EXPR_LEN` (1024 bytes).
+- `HardwareProfile`: `has_gpu`, `gpu_memory_bytes` and `quality` consider GPUs only. NPUs, TPUs and other AI accelerators no longer count.
+- `PrefsStore::save()` rejects data over 1 MiB (which `load()` already refused to read back) and paths that are not regular files.
+
+### Changed
+- Dependencies: `abaco` 0.22 → 1.1, `ai-hwaccel` 0.23 → 1.2 (without its CLI dependencies), `libro` 0.22 → 0.92, `criterion` 0.5 → 0.8.
+- `libro` now hashes the audit chain with BLAKE3 instead of SHA-256, so entry hashes differ from 0.23.
+- `HardwareProfile::device_name` is the marketing name when the driver reports one.
+- `abaco` 1.1 adds functions to expression fields: postfix `!`, `fib`, `isprime`, `mean`, `median`, `stddev` and others. `binomial`, `choose`, `nextprime` and `totient` are rejected, because large arguments make them run without bound or overflow.
+- `Toasts::gc()` reads the clock once per pass instead of once per toast.
+- Benchmarks and examples declare `required-features`, so every feature builds and lints on its own; CI checks each one.
+
+### Fixed
+- **history**: undoing, recording a new action and undoing again returned actions that had already been undone, so callers reversed them twice.
+- **history**: `page()` panicked when `offset + limit` overflowed.
+- **command**: a `CompoundCommand` whose `reverse()` failed part-way stayed half-reversed, and retrying the undo reversed sub-commands twice. It now re-applies them, mirroring the rollback in `apply()`.
+- **command**, **notification**, **recent**: a very large maximum (e.g. `usize::MAX` for "unlimited") panicked on allocation.
+- **notification**: `NotificationLog` with a cap of 0 kept one entry.
+- **hierarchy**: nodes in a parent cycle disappeared. The cycle is now broken at its first member.
+- **hierarchy**: duplicate ids doubled the subtree at every level (2ⁿ nodes).
+- **hierarchy**: a long parent chain overflowed the stack and aborted the process. Building and flattening are now iterative, and depth is capped at `MAX_DEPTH` (512).
+- **hierarchy**: `flatten()` dropped everything below level 512.
+- **expr**: long runs of unary signs or `^` overflowed the stack and aborted the process.
+- **expr**: `ExprError` exposes the underlying error through `source()`.
+- **hw**: memory of several small GPUs was added up to pick the quality tier.
+- **prefs**: `save()` truncated the file in place, so a crash or full disk lost all preferences. It now writes a temporary file and renames it.
+- **prefs**: the file was readable by other users between creation and the permission change.
+- **prefs**: the 1 MiB load limit did not apply to devices and pipes, which report a size of 0.
+- **prefs**: `config_dir()` used an empty or relative `XDG_CONFIG_HOME`, putting config files in the working directory.
+- **prefs**: `load_or_default()` logs a warning when an existing file is unreadable or corrupt.
+- **recent**: one path that is not valid UTF-8 made saving the whole preferences file fail.
+- **recent**: loading did not enforce the cap or remove duplicates.
+- **recent**: `prune_missing()` removed files it was merely not allowed to check.
+- **ci**: the MSRV job and release build ran on stable, because `rust-toolchain.toml` overrode the toolchain they installed.
+
+### Security
+- `deny.toml` ignores RUSTSEC-2026-0543 (`chrono` is unmaintained; not a vulnerability). It is pulled in only by `libro`, which has no release without it.
+
+## [0.23.5] - 2026-03-24
 
 ### Fixed
 - **command**: `CommandHistory::execute()`/`push()` now correctly handle `max_depth=0` (no-op instead of leaking one entry).
@@ -14,6 +57,11 @@
 - **recent**: `with_max()` no longer silently caps capacity to 100 — honors the requested max.
 - **prefs**: `PrefsStore::load()` rejects files larger than 1 MiB to guard against OOM.
 - **notification**: `NotificationLog::with_max_entries()` no longer caps capacity to 1024 — honors the requested max.
+
+## [0.23.4] - 2026-03-24
+
+### Added
+- `CommandHistory::push()` — record an already-applied command onto the undo stack without executing it, for cases where the caller applies externally and just needs history tracking.
 
 ### Removed
 - `personality` feature flag and `bhava` dependency — personality/emotion editing belongs closer to consuming crates, not in shared editor primitives.

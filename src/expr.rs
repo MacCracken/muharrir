@@ -3,30 +3,54 @@
 //! Wraps [`abaco::Evaluator`] so users can type math expressions
 //! (e.g. `2*pi`, `sin(45)`, `sqrt(2)/2`) into any numeric editor field.
 
-#[cfg(feature = "expr")]
 use abaco::{EvalError, Evaluator, Value};
 
-#[cfg(feature = "expr")]
 thread_local! {
     static EVALUATOR: Evaluator = Evaluator::new();
 }
 
+/// Longest accepted expression, in bytes.
+///
+/// abaco's parser recurses once per unary sign or `^`, so unbounded input can
+/// overflow the stack and abort the process.
+pub const MAX_EXPR_LEN: usize = 1024;
+
+/// abaco functions whose running time grows with the *value* of their argument
+/// (or that overflow on large ones). `binomial(1e18, 5e17)` would never finish,
+/// freezing the editor from a text field.
+const UNBOUNDED_FUNCTIONS: [&str; 4] = ["binomial", "choose", "nextprime", "totient"];
+
 /// Evaluate a math expression string and return the result as `f64`.
-#[cfg(feature = "expr")]
-#[must_use = "expression result should be used"]
+///
+/// The result is always finite. Returns an error for input longer than
+/// [`MAX_EXPR_LEN`], for overflow or undefined results, and for functions with
+/// unbounded running time (`binomial`, `choose`, `nextprime`, `totient`).
 pub fn eval_f64(expr: &str) -> Result<f64, ExprError> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return Err(ExprError::Empty);
     }
+    if trimmed.len() > MAX_EXPR_LEN {
+        return Err(ExprError::TooLong(trimmed.len()));
+    }
+    // The evaluator has no variables, so a name can only be a function call.
+    // Calls need a parenthesis, which lets plain arithmetic skip the search.
+    if trimmed.contains('(')
+        && let Some(name) = UNBOUNDED_FUNCTIONS.iter().find(|f| trimmed.contains(**f))
+    {
+        return Err(ExprError::Unsupported(name));
+    }
     let value = EVALUATOR.with(|ev| ev.eval(trimmed))?;
-    let result = value.as_f64().ok_or(ExprError::NotNumeric(value));
+    let result = match value.as_f64() {
+        Some(v) if v.is_finite() => Ok(v),
+        Some(v) => Err(ExprError::NotFinite(v)),
+        None => Err(ExprError::NotNumeric(value)),
+    };
     tracing::trace!(expr = trimmed, ok = result.is_ok(), "expression evaluated");
     result
 }
 
 /// Evaluate an expression, falling back to a default value on error.
-#[cfg(feature = "expr")]
 #[must_use]
 #[inline]
 pub fn eval_or(expr: &str, default: f64) -> f64 {
@@ -34,55 +58,48 @@ pub fn eval_or(expr: &str, default: f64) -> f64 {
 }
 
 /// Try to evaluate an expression; if it fails, try parsing as a plain number.
-#[cfg(feature = "expr")]
+///
+/// Like [`eval_f64`], never returns NaN or an infinity.
 pub fn eval_or_parse(expr: &str) -> Result<f64, ExprError> {
     match eval_f64(expr) {
-        Ok(v) => Ok(v),
-        Err(_) => expr
+        Err(e) if !matches!(e, ExprError::TooLong(_)) => expr
             .trim()
             .parse::<f64>()
-            .map_err(|_| ExprError::ParseFailed(expr.to_string())),
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| ExprError::ParseFailed(expr.to_string())),
+        result => result,
     }
 }
 
 /// Expression evaluation error.
-#[cfg(feature = "expr")]
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ExprError {
     /// Input string was empty or whitespace-only.
+    #[error("empty expression")]
     Empty,
+    /// Input was longer than [`MAX_EXPR_LEN`]; holds its length in bytes.
+    #[error("expression too long ({0} bytes, max {MAX_EXPR_LEN})")]
+    TooLong(usize),
+    /// Expression uses a function with unbounded running time.
+    #[error("function not supported in editor fields: {0}")]
+    Unsupported(&'static str),
+    /// Expression evaluated to NaN or an infinity.
+    #[error("result is not a finite number: {0}")]
+    NotFinite(f64),
     /// Expression evaluated to a non-numeric value.
+    #[error("non-numeric result: {0}")]
     NotNumeric(Value),
     /// Could not evaluate or parse the expression.
+    #[error("cannot parse: {0}")]
     ParseFailed(String),
     /// Evaluation error from abaco.
-    Eval(EvalError),
+    #[error("eval error: {0}")]
+    Eval(#[from] EvalError),
 }
 
-#[cfg(feature = "expr")]
-impl std::fmt::Display for ExprError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ExprError::Empty => write!(f, "empty expression"),
-            ExprError::NotNumeric(v) => write!(f, "non-numeric result: {v}"),
-            ExprError::ParseFailed(s) => write!(f, "cannot parse: {s}"),
-            ExprError::Eval(e) => write!(f, "eval error: {e}"),
-        }
-    }
-}
-
-#[cfg(feature = "expr")]
-impl std::error::Error for ExprError {}
-
-#[cfg(feature = "expr")]
-impl From<EvalError> for ExprError {
-    fn from(e: EvalError) -> Self {
-        ExprError::Eval(e)
-    }
-}
-
-#[cfg(all(test, feature = "expr"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -133,5 +150,61 @@ mod tests {
         assert!((eval_or_parse("2*pi").unwrap() - std::f64::consts::TAU).abs() < 1e-10);
         assert!((eval_or_parse("42.5").unwrap() - 42.5).abs() < f64::EPSILON);
         assert!(eval_or_parse("not_a_number!@#").is_err());
+    }
+
+    #[test]
+    fn non_finite_results_are_errors() {
+        for expr in ["1e308 * 10", "-1e308 * 10", "0^(-1)", "(-8)^0.5", "1e999"] {
+            assert!(
+                matches!(eval_f64(expr), Err(ExprError::NotFinite(_))),
+                "{expr}"
+            );
+            assert!((eval_or(expr, 7.0) - 7.0).abs() < f64::EPSILON, "{expr}");
+        }
+        for text in ["NaN", "inf", "-infinity", "1e999"] {
+            assert!(eval_or_parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn length_is_bounded() {
+        // Both shapes recurse per character and used to overflow the stack.
+        for unit in ["-", "1^"] {
+            let long = format!("{}1", unit.repeat(500_000));
+            assert!(matches!(eval_f64(&long), Err(ExprError::TooLong(_))));
+            assert!(matches!(eval_or_parse(&long), Err(ExprError::TooLong(_))));
+
+            // The longest accepted input must be safe on a small thread stack.
+            let longest = format!("{}1", unit.repeat((MAX_EXPR_LEN - 1) / unit.len()));
+            std::thread::Builder::new()
+                .stack_size(1024 * 1024)
+                .spawn(move || eval_f64(&longest).unwrap())
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn unbounded_functions_are_rejected() {
+        for expr in [
+            "binomial(1e18, 5e17)",
+            "1 + choose(1e18, 5e17)",
+            "totient(9223372036854775783)",
+            "nextprime(1e20)",
+        ] {
+            assert!(
+                matches!(eval_f64(expr), Err(ExprError::Unsupported(_))),
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn eval_error_exposes_its_source() {
+        use std::error::Error;
+        let err = eval_f64("1/0").unwrap_err();
+        assert!(matches!(err, ExprError::Eval(EvalError::DivisionByZero)));
+        assert!(err.source().is_some());
     }
 }

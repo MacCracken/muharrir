@@ -1,8 +1,9 @@
 //! Modified/dirty state tracking for editor documents.
 //!
 //! Tracks whether a document has unsaved changes relative to its last save
-//! point. Integrates with [`super::command::CommandHistory`] by comparing
-//! the current command count against the save-point snapshot.
+//! point. Independent of the undo stacks: call [`DirtyState::mark_dirty`] after
+//! every edit, undo and redo. Undoing back to the saved content therefore still
+//! counts as dirty.
 
 /// Tracks whether a document has been modified since last save.
 ///

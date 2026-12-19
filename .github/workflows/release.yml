@@ -12,6 +12,9 @@ jobs:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     needs: [ci]
+    env:
+      # rust-toolchain.toml would otherwise override the toolchain installed below.
+      RUSTUP_TOOLCHAIN: "1.100"
     strategy:
       fail-fast: false
       matrix:
@@ -30,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.89"
+          toolchain: "1.100"
       - run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:

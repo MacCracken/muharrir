@@ -77,8 +77,10 @@ where
 /// A group of commands executed as a single undo/redo unit.
 ///
 /// Commands are applied in order and reversed in reverse order (matching
-/// shruti's `Compound` variant behaviour). If a sub-command fails during
-/// apply, all previously-applied sub-commands are rolled back (best-effort).
+/// shruti's `Compound` variant behaviour). Both directions are all-or-nothing:
+/// if a sub-command fails, the ones already processed are restored
+/// (best-effort) so the target is left as it was and the operation can be
+/// retried.
 #[derive(Debug, Clone)]
 pub struct CompoundCommand<C> {
     commands: Vec<C>,
@@ -153,8 +155,20 @@ impl<C: Command> Command for CompoundCommand<C> {
     }
 
     fn reverse(&mut self, target: &mut Self::Target) -> Result<(), Self::Error> {
-        for cmd in self.commands.iter_mut().rev() {
-            cmd.reverse(target)?;
+        for i in (0..self.commands.len()).rev() {
+            if let Err(e) = self.commands[i].reverse(target) {
+                tracing::error!(
+                    failed_at = i,
+                    total = self.commands.len(),
+                    "compound reverse failed, re-applying"
+                );
+                for restore in &mut self.commands[i + 1..] {
+                    if let Err(restore_err) = restore.apply(target) {
+                        tracing::error!(?restore_err, "re-apply failed during compound reverse");
+                    }
+                }
+                return Err(e);
+            }
         }
         tracing::debug!(count = self.commands.len(), desc = %self.description, "compound reversed");
         Ok(())
@@ -197,10 +211,13 @@ impl<C> CommandHistory<C> {
     }
 
     /// Create a new command history with a custom max depth.
+    ///
+    /// Any depth is honored; the stack grows on demand, so a very large
+    /// `max_depth` means "unlimited" rather than a large allocation.
     #[must_use]
     pub fn with_max_depth(max_depth: usize) -> Self {
         Self {
-            undo_stack: VecDeque::with_capacity(max_depth),
+            undo_stack: VecDeque::with_capacity(max_depth.min(DEFAULT_MAX_DEPTH)),
             redo_stack: Vec::new(),
             max_depth,
         }
@@ -257,6 +274,11 @@ impl<C: Command> CommandHistory<C> {
     /// evicts the oldest command if at max depth. No-op when `max_depth` is 0.
     pub fn push(&mut self, cmd: C) {
         tracing::debug!(desc = cmd.description(), "command pushed (no apply)");
+        self.record(cmd);
+    }
+
+    /// Put an applied command on the undo stack, starting a new branch.
+    fn record(&mut self, cmd: C) {
         self.redo_stack.clear();
         if self.max_depth == 0 {
             return;
@@ -273,14 +295,7 @@ impl<C: Command> CommandHistory<C> {
     pub fn execute(&mut self, mut cmd: C, target: &mut C::Target) -> Result<(), C::Error> {
         cmd.apply(target)?;
         tracing::debug!(desc = cmd.description(), "command executed");
-        self.redo_stack.clear();
-        if self.max_depth == 0 {
-            return Ok(());
-        }
-        if self.undo_stack.len() >= self.max_depth {
-            self.undo_stack.pop_front();
-        }
-        self.undo_stack.push_back(cmd);
+        self.record(cmd);
         Ok(())
     }
 
@@ -518,6 +533,52 @@ mod tests {
     }
 
     #[test]
+    fn compound_failed_reverse_restores_target() {
+        #[derive(Debug)]
+        struct Push {
+            value: i32,
+            reverse_failures: usize,
+        }
+
+        impl Command for Push {
+            type Target = Vec<i32>;
+            type Error = String;
+            fn apply(&mut self, target: &mut Vec<i32>) -> Result<(), String> {
+                target.push(self.value);
+                Ok(())
+            }
+            fn reverse(&mut self, target: &mut Vec<i32>) -> Result<(), String> {
+                if self.reverse_failures > 0 {
+                    self.reverse_failures -= 1;
+                    return Err("busy".into());
+                }
+                target.pop();
+                Ok(())
+            }
+            fn description(&self) -> &str {
+                "push"
+            }
+        }
+
+        let push = |value, reverse_failures| Push {
+            value,
+            reverse_failures,
+        };
+        let mut target = vec![0];
+        let mut history = CommandHistory::new();
+        let compound = CompoundCommand::new("batch", vec![push(1, 0), push(2, 1), push(3, 0)]);
+        history.execute(compound, &mut target).unwrap();
+
+        // 3 is reversed, then 2 fails: 3 must come back.
+        assert!(history.undo(&mut target).is_err());
+        assert_eq!(target, [0, 1, 2, 3]);
+
+        // The command is still on the undo stack and a retry is exact.
+        assert!(history.undo(&mut target).unwrap());
+        assert_eq!(target, [0]);
+    }
+
+    #[test]
     fn compound_empty() {
         let mut target: Vec<i32> = vec![1, 2, 3];
         let mut compound: CompoundCommand<PushCmd> = CompoundCommand::new("empty", vec![]);
@@ -717,6 +778,16 @@ mod tests {
 
         history.push(PushCmd { value: 2 });
         assert_eq!(history.undo_count(), 0);
+    }
+
+    #[test]
+    fn history_unlimited_depth_does_not_preallocate() {
+        let mut history = CommandHistory::with_max_depth(usize::MAX);
+        assert_eq!(history.max_depth(), usize::MAX);
+        for value in 0..1000 {
+            history.push(PushCmd { value });
+        }
+        assert_eq!(history.undo_count(), 1000);
     }
 
     #[test]

@@ -1,11 +1,10 @@
 [package]
 name = "muharrir"
-version = "0.23.5"
+version = "0.24.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.100"
 license = "GPL-3.0-only"
 description = "Muharrir — shared editor primitives for AGNOS creative applications"
-homepage = "https://github.com/MacCracken/muharrir"
 repository = "https://github.com/MacCracken/muharrir"
 readme = "README.md"
 documentation = "https://docs.rs/muharrir"
@@ -30,9 +29,10 @@ full = ["history", "expr", "hw", "hierarchy", "inspector", "command", "notificat
 
 [dependencies]
 # Ecosystem (feature-gated)
-abaco = { version = "0.22", optional = true }
-ai-hwaccel = { version = "0.23", optional = true }
-libro = { version = "0.22", optional = true }
+abaco = { version = "1.1", optional = true }
+# Default features add the `cli` binary's tracing-subscriber; only the backends are needed.
+ai-hwaccel = { version = "1.2", default-features = false, features = ["all-backends"], optional = true }
+libro = { version = "0.92", optional = true }
 
 # Core
 serde = { version = "1", features = ["derive"] }
@@ -41,9 +41,18 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 serde_json = "1"
 
 [[bench]]
 name = "benchmarks"
 harness = false
+required-features = ["history", "expr", "hw", "hierarchy", "inspector", "command", "notification", "selection", "recent", "prefs"]
+
+[[example]]
+name = "basic"
+required-features = ["hierarchy", "inspector"]
+
+[[example]]
+name = "command_usage"
+required-features = ["command"]

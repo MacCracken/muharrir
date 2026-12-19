@@ -4,6 +4,8 @@
 //! and any editor that needs a collapsible tree panel.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 /// A unique identifier for nodes in the hierarchy.
 pub type NodeId = u64;
@@ -32,109 +34,169 @@ pub struct FlatEntry {
     pub name: String,
 }
 
+/// Maximum number of levels in a tree built by [`build_hierarchy`].
+///
+/// Keeps every recursive operation on the result (drop, clone, serialization,
+/// a consumer's own tree renderer) safe from stack overflow when the input is
+/// malformed, e.g. a project file holding one enormous parent chain.
+pub const MAX_DEPTH: usize = 512;
+
 /// Build a hierarchy tree from a flat list of items.
 ///
 /// The `get_parent` closure returns `None` for root items or `Some(parent_id)`.
 /// The `get_name` closure returns the display name for an item.
-/// Items whose parent is not in `ids` are treated as roots.
+///
+/// Every distinct id in `ids` appears exactly once in the result, whatever the
+/// parent links look like:
+///
+/// - Items whose parent is not in `ids`, or is the item itself, are roots.
+/// - Repeated ids are ignored after their first occurrence.
+/// - A parent cycle is broken at its first member in `ids` order, which becomes
+///   a root with the rest of the cycle below it.
+/// - Items nested deeper than [`MAX_DEPTH`] are kept in depth-first order as
+///   siblings on the deepest level.
 #[must_use]
 pub fn build_hierarchy<F, N>(ids: &[NodeId], get_parent: F, get_name: N) -> Vec<HierarchyNode>
 where
     F: Fn(NodeId) -> Option<NodeId>,
     N: Fn(NodeId) -> String,
 {
-    let id_set: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
-
-    // Pre-build parent→children map for O(N) total instead of O(N²).
-    let mut children_map: std::collections::HashMap<NodeId, Vec<NodeId>> =
-        std::collections::HashMap::new();
-    let mut root_ids = Vec::new();
-
+    // Nodes live in an arena in input order; links below are arena indices.
+    let mut index_of: HashMap<NodeId, usize> = HashMap::with_capacity(ids.len());
+    let mut arena: Vec<NodeId> = Vec::with_capacity(ids.len());
     for &id in ids {
-        match get_parent(id) {
-            Some(parent) if parent != id && id_set.contains(&parent) => {
-                children_map.entry(parent).or_default().push(id);
-            }
-            _ => root_ids.push(id),
+        if let Entry::Vacant(slot) = index_of.entry(id) {
+            slot.insert(arena.len());
+            arena.push(id);
         }
     }
 
-    tracing::debug!(
-        roots = root_ids.len(),
-        total = ids.len(),
-        "building hierarchy"
-    );
-
-    root_ids
+    let mut parents: Vec<Option<usize>> = arena
         .iter()
-        .map(|&id| build_node(id, 0, &children_map, &get_name))
-        .collect()
+        .enumerate()
+        .map(|(index, &id)| {
+            get_parent(id)
+                .and_then(|parent| index_of.get(&parent).copied())
+                .filter(|&parent| parent != index)
+        })
+        .collect();
+    let cycles = break_cycles(&mut parents);
+
+    // Thread siblings into linked lists, back to front to keep input order.
+    let mut first_root = None;
+    let mut first_child = vec![None; arena.len()];
+    let mut next_sibling = vec![None; arena.len()];
+    for index in (0..arena.len()).rev() {
+        let head = match parents[index] {
+            Some(parent) => &mut first_child[parent],
+            None => &mut first_root,
+        };
+        next_sibling[index] = head.replace(index);
+    }
+
+    // Iterative depth-first walk. `open` is the path from the current root to
+    // the node being filled; `cursors` holds the next sibling on each level.
+    let mut roots = Vec::new();
+    let mut open: Vec<HierarchyNode> = Vec::new();
+    let mut cursors = vec![first_root];
+    let mut clamped = 0_usize;
+    while let Some(cursor) = cursors.last_mut() {
+        let Some(index) = *cursor else {
+            cursors.pop();
+            continue;
+        };
+        *cursor = next_sibling[index];
+        let level = cursors.len() - 1;
+        let depth = level.min(MAX_DEPTH - 1);
+        clamped += usize::from(depth < level);
+        close_nodes(&mut open, &mut roots, depth);
+        let id = arena[index];
+        open.push(HierarchyNode {
+            id,
+            name: get_name(id),
+            children: Vec::new(),
+            depth,
+        });
+        cursors.push(first_child[index]);
+    }
+    close_nodes(&mut open, &mut roots, 0);
+
+    if cycles > 0 || clamped > 0 {
+        tracing::warn!(cycles, clamped, "malformed hierarchy repaired");
+    }
+    tracing::debug!(roots = roots.len(), total = arena.len(), "hierarchy built");
+    roots
 }
 
-fn build_node<N>(
-    id: NodeId,
-    depth: usize,
-    children_map: &std::collections::HashMap<NodeId, Vec<NodeId>>,
-    get_name: &N,
-) -> HierarchyNode
-where
-    N: Fn(NodeId) -> String,
-{
-    let children = children_map
-        .get(&id)
-        .map(|child_ids| {
-            child_ids
-                .iter()
-                .map(|&child_id| build_node(child_id, depth + 1, children_map, get_name))
-                .collect()
-        })
-        .unwrap_or_default();
+/// Turn the parent links into a forest by detaching one node per cycle.
+/// Returns the number of cycles broken.
+fn break_cycles(parents: &mut [Option<usize>]) -> usize {
+    // Which walk first reached each node. A walk that meets its own mark has
+    // gone round a cycle; meeting an older mark joins an already-checked chain.
+    let mut reached_by: Vec<Option<usize>> = vec![None; parents.len()];
+    let mut cycles = 0;
+    for start in 0..parents.len() {
+        let mut current = Some(start);
+        while let Some(node) = current {
+            match reached_by[node] {
+                None => {
+                    reached_by[node] = Some(start);
+                    current = parents[node];
+                }
+                Some(walk) if walk == start => {
+                    let mut first = node;
+                    let mut member = parents[node];
+                    while let Some(next) = member.filter(|&next| next != node) {
+                        first = first.min(next);
+                        member = parents[next];
+                    }
+                    parents[first] = None;
+                    cycles += 1;
+                    break;
+                }
+                Some(_) => break,
+            }
+        }
+    }
+    cycles
+}
 
-    HierarchyNode {
-        id,
-        name: get_name(id),
-        children,
-        depth,
+/// Move finished nodes from the open path into their parents until `depth`
+/// nodes remain open.
+fn close_nodes(open: &mut Vec<HierarchyNode>, roots: &mut Vec<HierarchyNode>, depth: usize) {
+    while open.len() > depth
+        && let Some(node) = open.pop()
+    {
+        match open.last_mut() {
+            Some(parent) => parent.children.push(node),
+            None => roots.push(node),
+        }
     }
 }
 
 /// Flatten a hierarchy tree into a depth-first list for display.
+///
+/// Iterative, so trees of any depth are flattened completely.
 #[must_use]
 pub fn flatten(nodes: &[HierarchyNode]) -> Vec<FlatEntry> {
     let mut result = Vec::new();
-    for node in nodes {
-        flatten_node(node, &mut result);
+    let mut levels = vec![nodes.iter()];
+    while let Some(level) = levels.last_mut() {
+        let Some(node) = level.next() else {
+            levels.pop();
+            continue;
+        };
+        result.push(FlatEntry {
+            depth: node.depth,
+            id: node.id,
+            name: node.name.clone(),
+        });
+        if !node.children.is_empty() {
+            levels.push(node.children.iter());
+        }
     }
     tracing::debug!(entries = result.len(), "hierarchy flattened");
     result
-}
-
-/// Maximum recursion depth for flattening to prevent stack overflow on
-/// malformed or deeply-nested trees.
-const MAX_FLATTEN_DEPTH: usize = 512;
-
-#[inline]
-fn flatten_node(node: &HierarchyNode, result: &mut Vec<FlatEntry>) {
-    flatten_node_bounded(node, result, 0);
-}
-
-fn flatten_node_bounded(node: &HierarchyNode, result: &mut Vec<FlatEntry>, recursion: usize) {
-    if recursion >= MAX_FLATTEN_DEPTH {
-        tracing::warn!(
-            id = node.id,
-            depth = recursion,
-            "flatten_node hit max recursion depth, skipping subtree"
-        );
-        return;
-    }
-    result.push(FlatEntry {
-        depth: node.depth,
-        id: node.id,
-        name: node.name.clone(),
-    });
-    for child in &node.children {
-        flatten_node_bounded(child, result, recursion + 1);
-    }
 }
 
 #[cfg(test)]
@@ -219,22 +281,32 @@ mod tests {
         assert_eq!(tree.len(), 2);
     }
 
+    /// `(id, depth)` pairs of the flattened tree.
+    fn rows(tree: &[HierarchyNode]) -> Vec<(NodeId, usize)> {
+        flatten(tree).iter().map(|e| (e.id, e.depth)).collect()
+    }
+
     #[test]
-    fn mutual_cycle_treated_as_roots() {
-        // Nodes that form a cycle: 1→2, 2→1 — both should become roots
-        // since neither can be resolved as a child without infinite recursion
-        let tree = build_hierarchy(
-            &[1, 2],
-            |id| {
-                if id == 1 { Some(2) } else { Some(1) }
-            },
-            names,
-        );
-        // With our children_map approach: 1's parent is 2 (in set), 2's parent is 1 (in set).
-        // Neither is a root. So roots is empty, but both are children of each other.
-        // This is expected — cycles aren't trees. Verify no panic at minimum.
-        let flat = flatten(&tree);
-        assert!(flat.len() <= 2);
+    fn mutual_cycle_is_broken_at_first_member() {
+        let tree = build_hierarchy(&[1, 2], |id| Some(if id == 1 { 2 } else { 1 }), names);
+        assert_eq!(rows(&tree), [(1, 0), (2, 1)]);
+    }
+
+    #[test]
+    fn cycle_with_branches_keeps_every_node() {
+        // 5 → 4 → 2 → 3 → 4: the cycle is {2, 3, 4} and 5 hangs off it. 5 comes
+        // first but is not on the cycle, so it must stay a child of 4.
+        let links = HashMap::from([(5, 4), (4, 2), (2, 3), (3, 4)]);
+        let tree = build_hierarchy(&[5, 2, 3, 4, 9], |id| links.get(&id).copied(), names);
+        assert_eq!(rows(&tree), [(2, 0), (4, 1), (5, 2), (3, 2), (9, 0)]);
+    }
+
+    #[test]
+    fn duplicate_ids_do_not_multiply_subtrees() {
+        // Used to double the subtree on every level: 2^n nodes.
+        let ids: Vec<NodeId> = (0..64).flat_map(|id| [id, id]).collect();
+        let tree = build_hierarchy(&ids, |id| id.checked_sub(1), names);
+        assert_eq!(flatten(&tree).len(), 64);
     }
 
     #[test]
@@ -250,19 +322,60 @@ mod tests {
     }
 
     #[test]
-    fn flatten_respects_max_depth() {
-        // Build a chain deeper than MAX_FLATTEN_DEPTH to verify no stack overflow
-        let count = super::MAX_FLATTEN_DEPTH + 10;
-        let ids: Vec<u64> = (0..count as u64).collect();
+    fn over_deep_chain_keeps_every_node_in_order() {
+        // Deep enough to overflow the stack if any step were recursive.
+        let count = 200_000;
+        let ids: Vec<NodeId> = (0..count).collect();
+        let tree = build_hierarchy(&ids, |id| id.checked_sub(1), |id| format!("N{id}"));
+        let flat = flatten(&tree);
+        assert!(flat.iter().map(|e| e.id).eq(0..count));
+        assert!(
+            flat.iter()
+                .all(|e| e.depth == (e.id as usize).min(MAX_DEPTH - 1))
+        );
+    }
+
+    #[test]
+    fn clamped_level_resumes_at_the_right_depth() {
+        // A chain two levels too deep, then a sibling branch under the root.
+        let last = MAX_DEPTH as NodeId + 1;
+        let ids: Vec<NodeId> = (0..=last + 1).collect();
         let tree = build_hierarchy(
             &ids,
-            |id| if id > 0 { Some(id - 1) } else { None },
-            |id| format!("N{id}"),
+            |id| {
+                if id == last + 1 {
+                    Some(0)
+                } else {
+                    id.checked_sub(1)
+                }
+            },
+            names,
         );
-        let flat = flatten(&tree);
-        // Should have capped at MAX_FLATTEN_DEPTH entries (root at depth 0
-        // through depth MAX_FLATTEN_DEPTH-1), skipping the rest
-        assert_eq!(flat.len(), super::MAX_FLATTEN_DEPTH);
+        let rows = rows(&tree);
+        assert_eq!(rows.len(), ids.len());
+        assert_eq!(rows[last as usize], (last, MAX_DEPTH - 1));
+        assert_eq!(rows[last as usize + 1], (last + 1, 1));
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].children.len(), 2);
+    }
+
+    #[test]
+    fn flatten_handles_hand_built_trees_of_any_depth() {
+        let mut node = HierarchyNode {
+            id: 0,
+            name: String::new(),
+            children: vec![],
+            depth: 0,
+        };
+        for id in 1..(MAX_DEPTH as NodeId * 2) {
+            node = HierarchyNode {
+                id,
+                name: String::new(),
+                children: vec![node],
+                depth: 0,
+            };
+        }
+        assert_eq!(flatten(&[node]).len(), MAX_DEPTH * 2);
     }
 
     #[test]

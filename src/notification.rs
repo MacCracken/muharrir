@@ -100,7 +100,12 @@ impl Toast {
     #[must_use]
     #[inline]
     pub fn is_expired(&self) -> bool {
-        self.created.elapsed() >= self.duration
+        self.is_expired_at(Instant::now())
+    }
+
+    #[inline]
+    fn is_expired_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created) >= self.duration
     }
 
     /// Progress from 0.0 (just created) to 1.0 (expired).
@@ -166,15 +171,22 @@ impl Toasts {
 
     /// Remove expired toasts. Call each frame.
     pub fn gc(&mut self) {
+        if self.active.is_empty() {
+            return;
+        }
         let before = self.active.len();
-        self.active.retain(|t| !t.is_expired());
+        // One clock read for the whole pass: it can cost over a microsecond.
+        let now = Instant::now();
+        self.active.retain(|t| !t.is_expired_at(now));
         let removed = before - self.active.len();
         if removed > 0 {
             tracing::trace!(removed, remaining = self.active.len(), "toasts gc");
         }
     }
 
-    /// Active (non-expired) toasts, newest last.
+    /// Active toasts, newest last.
+    ///
+    /// Toasts that expired since the last [`gc`](Self::gc) are still included.
     #[must_use]
     #[inline]
     pub fn active(&self) -> &[Toast] {
@@ -251,10 +263,12 @@ impl NotificationLog {
     }
 
     /// Create a log with a custom max entries cap.
+    ///
+    /// Any cap is honored and storage grows on demand. A cap of 0 keeps nothing.
     #[must_use]
     pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
-            entries: VecDeque::with_capacity(max_entries),
+            entries: VecDeque::with_capacity(max_entries.min(DEFAULT_MAX_LOG)),
             max_entries,
             next_seq: 0,
         }
@@ -289,6 +303,9 @@ impl NotificationLog {
             source = %notification.source,
             "notification logged"
         );
+        if self.max_entries == 0 {
+            return;
+        }
         if self.entries.len() >= self.max_entries {
             self.entries.pop_front();
         }
@@ -517,6 +534,22 @@ mod tests {
         // Oldest evicted, newest kept
         assert_eq!(log.entries()[0].message, "msg 2");
         assert_eq!(log.entries()[2].message, "msg 4");
+    }
+
+    #[test]
+    fn log_zero_cap_keeps_nothing() {
+        let mut log = NotificationLog::with_max_entries(0);
+        log.push("a", Severity::Info, "test");
+        log.push("b", Severity::Info, "test");
+        assert!(log.is_empty());
+    }
+
+    #[test]
+    fn log_unlimited_cap_does_not_preallocate() {
+        let mut log = NotificationLog::with_max_entries(usize::MAX);
+        log.push("a", Severity::Info, "test");
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.max_entries(), usize::MAX);
     }
 
     #[test]

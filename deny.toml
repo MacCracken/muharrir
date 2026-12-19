@@ -2,7 +2,12 @@
 all-features = true
 
 [advisories]
-ignore = []
+ignore = [
+    # chrono is unmaintained (no known vulnerability). It comes in only through
+    # libro, whose latest crates.io release (0.92.0) still depends on it.
+    # Remove once libro moves off chrono.
+    { id = "RUSTSEC-2026-0543", reason = "transitive via libro, no upgrade available" },
+]
 
 [licenses]
 allow = [

@@ -4,17 +4,59 @@
 //! Maintains a most-recently-used list with deduplication, configurable
 //! max size, and serde support for persistence across sessions.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// A capped, most-recently-used file list.
 ///
 /// Adding a path moves it to the front (most recent). Duplicates are
 /// automatically removed. The list is capped at `max_entries`.
-/// Serializable for persistence in preferences files.
+/// Serializable for persistence in preferences files: paths that are not valid
+/// UTF-8 cannot be represented there and are left out, and loading re-applies
+/// the cap and deduplication in case the file was edited by hand.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "StoredRecentFiles")]
 pub struct RecentFiles {
+    #[serde(serialize_with = "serialize_utf8_paths")]
     entries: Vec<PathBuf>,
     max_entries: usize,
+}
+
+/// On-disk form of [`RecentFiles`], before its invariants are restored.
+#[derive(serde::Deserialize)]
+struct StoredRecentFiles {
+    entries: Vec<PathBuf>,
+    max_entries: usize,
+}
+
+impl From<StoredRecentFiles> for RecentFiles {
+    fn from(stored: StoredRecentFiles) -> Self {
+        let StoredRecentFiles {
+            mut entries,
+            max_entries,
+        } = stored;
+        let mut seen = HashSet::with_capacity(entries.len());
+        entries.retain(|p| seen.insert(p.clone()));
+        entries.truncate(max_entries);
+        Self {
+            entries,
+            max_entries,
+        }
+    }
+}
+
+/// serde refuses non-UTF-8 paths, which would fail the save of the whole
+/// preferences file because of one oddly named document.
+fn serialize_utf8_paths<S: serde::Serializer>(
+    entries: &[PathBuf],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let representable: Vec<&str> = entries.iter().filter_map(|p| p.to_str()).collect();
+    let skipped = entries.len() - representable.len();
+    if skipped > 0 {
+        tracing::warn!(skipped, "non-UTF-8 recent files not persisted");
+    }
+    serializer.collect_seq(representable)
 }
 
 /// Default maximum recent entries.
@@ -31,10 +73,12 @@ impl RecentFiles {
     }
 
     /// Create an empty recent files list with a custom max.
+    ///
+    /// Any max is honored; storage grows on demand.
     #[must_use]
     pub fn with_max(max_entries: usize) -> Self {
         Self {
-            entries: Vec::with_capacity(max_entries),
+            entries: Vec::with_capacity(max_entries.min(DEFAULT_MAX_RECENT)),
             max_entries,
         }
     }
@@ -102,9 +146,12 @@ impl RecentFiles {
     }
 
     /// Remove entries whose paths no longer exist on disk.
+    ///
+    /// Paths that cannot be checked (e.g. permission denied) are kept.
     pub fn prune_missing(&mut self) {
         let before = self.entries.len();
-        self.entries.retain(|p| p.exists());
+        self.entries
+            .retain(|p| !matches!(p.try_exists(), Ok(false)));
         let removed = before - self.entries.len();
         if removed > 0 {
             tracing::debug!(removed, "pruned missing recent files");
@@ -234,5 +281,36 @@ mod tests {
 
         assert_eq!(recent.len(), 1);
         assert_eq!(recent.entries()[0], std::env::temp_dir());
+    }
+
+    #[test]
+    fn with_max_unlimited_does_not_preallocate() {
+        let mut recent = RecentFiles::with_max(usize::MAX);
+        recent.add("/a");
+        assert_eq!(recent.max_entries(), usize::MAX);
+        assert_eq!(recent.len(), 1);
+    }
+
+    #[test]
+    fn deserialize_restores_cap_and_dedup() {
+        let json = r#"{"entries":["/a","/b","/a","/c"],"max_entries":2}"#;
+        let recent: RecentFiles = serde_json::from_str(json).unwrap();
+        assert_eq!(recent.entries(), [PathBuf::from("/a"), "/b".into()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_does_not_block_serialization() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut recent = RecentFiles::new();
+        recent.add("/ok");
+        recent.add(Path::new(OsStr::from_bytes(b"/bad\xff")));
+        assert_eq!(recent.len(), 2);
+
+        let json = serde_json::to_string(&recent).unwrap();
+        let loaded: RecentFiles = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.entries(), [PathBuf::from("/ok")]);
     }
 }

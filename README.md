@@ -2,7 +2,7 @@
 
 > **Muharrir** (Arabic: محرر — editor/author) — Shared editor primitives for AGNOS creative applications.
 
-Reusable building blocks for editor UIs: undo/redo history, expression evaluation, hardware detection, hierarchy trees, and property inspection.
+Reusable building blocks for editor UIs: undo/redo history and commands, expression evaluation, hardware detection, hierarchy trees, property inspection, selection, notifications, and preferences.
 
 ## Consumers
 
@@ -22,7 +22,12 @@ Reusable building blocks for editor UIs: undo/redo history, expression evaluatio
 | `hw` | yes | ai-hwaccel | Hardware detection and quality tiers |
 | `hierarchy` | yes | — | Generic parent-child tree building |
 | `inspector` | yes | — | Property sheet for editor panels |
-| `personality` | no | bhava | NPC personality/emotion editing |
+| `command` | yes | — | Generic command pattern with undo/redo stacks |
+| `notification` | yes | — | Toast notifications and persistent log |
+| `selection` | yes | — | Generic selection tracking and panel visibility |
+| `dirty` | yes | — | Modified/dirty state tracking with save-point |
+| `recent` | yes | — | Recent files list with cap and persistence |
+| `prefs` | yes | serde_json | Preferences storage with JSON I/O |
 | `full` | no | all above | Everything enabled |
 
 ## Quick Start
@@ -42,6 +47,10 @@ let flat = flatten(&tree);
 let mut sheet = PropertySheet::new();
 sheet.push(Property::new("Transform", "position", "(1, 2, 3)"));
 ```
+
+## Requirements
+
+Rust 1.100 or newer (edition 2024).
 
 ## License
 
