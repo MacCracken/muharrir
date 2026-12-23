@@ -1,0 +1,127 @@
+# inspector.tcyr — the property sheet of 0.24.0's `inspector`: its 7 tests, and what lies between.
+
+include "tests/core.cyr"
+
+fn test_properties(): i64 {
+    var s: MuharrirPropertySheet;
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+
+    test_group("property_sheet_empty");
+    muharrir_sheet_init(&s);
+    assert_eq(muharrir_sheet_is_empty(&s), 1, "empty at first");
+    assert_eq(muharrir_sheet_len(&s), 0, "no properties");
+    fine(muharrir_sheet_to_json(&s, &out), "to_json");
+    wrote(&out, "{\"properties\":[]}", "an empty sheet in JSON");
+
+    test_group("property_new, property_equality");
+    fine(muharrir_sheet_push(&s, "Transform", "position", "(1, 2, 3)"), "push");
+    var p = muharrir_sheet_at(&s, 0);
+    says(muharrir_property_category(p), "Transform", "category");
+    says(muharrir_property_name(p), "position", "name");
+    says(muharrir_property_value(p), "(1, 2, 3)", "value");
+
+    test_group("property_serde_serialize");
+    fine(muharrir_property_to_json(p, &out), "to_json");
+    wrote(&out, "{\"category\":\"Transform\",\"name\":\"position\",\"value\":\"(1, 2, 3)\"}", "a property in JSON");
+
+    test_group("property_sheet_push_and_query");
+    fine(muharrir_sheet_push(&s, "Transform", "rotation", "(0, 0, 0)"), "push");
+    fine(muharrir_sheet_push(&s, "Material", "color", "red"), "push");
+    assert_eq(muharrir_sheet_len(&s), 3, "three properties");
+    fine(muharrir_sheet_by_category(&s, "Transform", &out), "by_category");
+    assert_eq(out.len, 2, "two are Transform's");
+    says(muharrir_property_name(_muharrir_buf_at(&out, 1)), "rotation", "the second of them");
+    fine(muharrir_sheet_by_category(&s, "Material", &out), "by_category");
+    assert_eq(out.len, 1, "one is Material's");
+    fine(muharrir_sheet_by_category(&s, "Audio", &out), "by_category");
+    assert_eq(out.len, 0, "none is Audio's");
+
+    test_group("property_sheet_serialize");
+    fine(muharrir_sheet_to_json(&s, &out), "to_json");
+    wrote(&out, "{\"properties\":[{\"category\":\"Transform\",\"name\":\"position\",\"value\":\"(1, 2, 3)\"},"
+      + "{\"category\":\"Transform\",\"name\":\"rotation\",\"value\":\"(0, 0, 0)\"},"
+      + "{\"category\":\"Material\",\"name\":\"color\",\"value\":\"red\"}]}", "the sheet in JSON");
+    muharrir_sheet_drop(&s);
+    return muharrir_buf_drop(&out);
+}
+
+fn test_categories(): i64 {
+    test_group("categories_ordered");
+    var s: MuharrirPropertySheet;
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    muharrir_sheet_init(&s);
+    fine(muharrir_sheet_reserve(&s, 3), "reserve");
+    fine(muharrir_sheet_push(&s, "B", "x", "1"), "push");
+    fine(muharrir_sheet_push(&s, "A", "y", "2"), "push");
+    fine(muharrir_sheet_push(&s, "B", "z", "3"), "push");
+    fine(muharrir_sheet_categories(&s, &out), "categories");
+    assert_eq(out.len, 2, "each once");
+    says(_muharrir_text_str(_muharrir_buf_at(&out, 0)), "B", "in the order they came in");
+    says(_muharrir_text_str(_muharrir_buf_at(&out, 1)), "A", "in the order they came in");
+
+    test_group("many categories, each twice");
+    muharrir_sheet_drop(&s);
+    var name: MuharrirBuf;
+    muharrir_buf_init(&name);
+    var i = 0;
+    while (i < 2000) {
+        name.len = 0;
+        # 7 has no factor in common with 1000, so the names come in a mixed order.
+        fine(_muharrir_buf_int(&name, i * 7 % 1000), "a name");
+        fine(muharrir_sheet_push(&s, muharrir_buf_str(&name), "x", ""), "push");
+        i = i + 1;
+    }
+    fine(muharrir_sheet_categories(&s, &out), "categories");
+    assert_eq(out.len, 1000, "a thousand");
+    var right = 0;
+    i = 0;
+    while (i < 1000) {
+        name.len = 0;
+        fine(_muharrir_buf_int(&name, i * 7 % 1000), "a name");
+        var c: Str = _muharrir_text_str(_muharrir_buf_at(&out, i));
+        if (_muharrir_str_cmp(c, muharrir_buf_str(&name)) == 0) { right = right + 1; }
+        i = i + 1;
+    }
+    assert_eq(right, 1000, "in the order they came in");
+    muharrir_buf_drop(&name);
+    muharrir_buf_drop(&out);
+    return muharrir_sheet_drop(&s);
+}
+
+fn test_no_memory(): i64 {
+    test_group("without memory");
+    var s: MuharrirPropertySheet;
+    muharrir_sheet_init(&s);
+    var refused = 0;
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 10) {
+        assert_eq(muharrir_sheet_len(&s), 0, "no property is half there");
+        fl_fail_after(refused);
+        e = muharrir_sheet_push(&s, "Transform", "x", "1");
+        fl_fail_after(-1);
+        refused = refused + 1;
+    }
+    fine(e, "push once there is enough");
+    assert_gt(refused, 1, "after a refusal");
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    fl_fail_after(0);
+    e = muharrir_sheet_to_json(&s, &out);
+    fl_fail_after(-1);
+    assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "to_json");
+    assert_eq(out.len, 0, "nothing written");
+    muharrir_buf_drop(&out);
+    return muharrir_sheet_drop(&s);
+}
+
+fn main(): i64 {
+    begin();
+    test_properties();
+    test_categories();
+    test_no_memory();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

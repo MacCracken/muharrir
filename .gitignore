@@ -7,3 +7,11 @@ benchmarks.md
 *.swo
 *~
 .DS_Store
+core
+core.*
+!/tests/core.*
+**/__pycache__/
+
+# Cyrius port
+/rust-old/target/
+/build/

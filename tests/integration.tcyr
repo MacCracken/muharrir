@@ -1,0 +1,315 @@
+# integration.tcyr — 0.24.0's 11 integration tests: the modules together, the three bridges included.
+
+include "lib/hashmap.cyr"
+include "lib/ct.cyr"
+include "lib/keccak.cyr"
+include "lib/fs.cyr"
+include "lib/args.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "lib/process.cyr"
+include "lib/slice.cyr"
+include "lib/random.cyr"
+include "lib/patra.cyr"
+include "lib/sigil-mldsa.cyr"
+include "lib/sigil_sha_ni.cyr"
+include "lib/sigil_sha256.cyr"
+include "lib/sigil_hex.cyr"
+include "lib/abaco.cyr"
+include "lib/libro.cyr"
+include "lib/ai-hwaccel.cyr"
+include "tests/core.cyr"
+include "src/expr.cyr"
+include "src/history.cyr"
+include "src/hw.cyr"
+
+const DISK_FULL = 2001;
+
+fn as_ops(p): *MuharrirCommandOps { return p; }
+
+fn ops(at, apply, reverse, describe): i64 {
+    var t: *MuharrirCommandOps = as_ops(at);
+    t.apply = apply;
+    t.reverse = reverse;
+    t.describe = describe;
+    t.drop = 0;
+    return 0;
+}
+
+# A command that adds 1 to a word.
+fn inc_apply(d, target): i64 {
+    store64(target, load64(target) + 1);
+    return 0;
+}
+fn inc_reverse(d, target): i64 {
+    store64(target, load64(target) - 1);
+    return 0;
+}
+fn inc_says(d): cstring { return "increment"; }
+var inc_ops[4];
+
+fn inc(c: *MuharrirCommand): i64 {
+    ops(&inc_ops, &inc_apply, &inc_reverse, &inc_says);
+    c.data = 0;
+    c.ops = as_ops(&inc_ops);
+    return 0;
+}
+
+fn test_expr_and_inspector(): i64 {
+    test_group("expr_driven_inspector_field");
+    var v = 0;
+    fine(muharrir_eval_f64("2 * pi", &v, 0), "eval");
+    var x: f64 = v;
+    var text[32];
+    var n = fmt_float_fixed_buf(x, &text, 2);
+    var t: MuharrirText;
+    t.data = &text;
+    t.len = n;
+    var s: MuharrirPropertySheet;
+    muharrir_sheet_init(&s);
+    fine(muharrir_sheet_push(&s, "Transform", "x", _muharrir_text_str(&t)), "push");
+    says(muharrir_property_value(muharrir_sheet_at(&s, 0)), "6.28", "the field's value");
+    return muharrir_sheet_drop(&s);
+}
+
+fn test_history(): i64 {
+    var h: MuharrirHistory;
+    test_group("history_tracks_property_changes");
+    muharrir_history_init(&h);
+    fine(muharrir_history_record(&h, "inspector", "set_property",
+        "{\"category\":\"Transform\",\"name\":\"x\",\"before\":\"0.0\",\"after\":\"5.0\"}", 0), "record");
+    assert_eq(muharrir_history_len(&h), 1, "one action");
+    assert_eq(muharrir_history_verify(&h), 1, "intact");
+    says(entry_action(muharrir_history_undo(&h)), "set_property", "undone");
+    muharrir_history_drop(&h);
+
+    test_group("full_editor_workflow");
+    muharrir_history_init(&h);
+    var x = 0;
+    fine(muharrir_eval_f64("sqrt(2)/2", &x, 0), "eval");
+    var y: f64 = muharrir_eval_or("bad_input", 0.0);
+    assert_eq(x, 0x3FE6A09E667F3BCD, "sqrt(2)/2");
+    assert_eq(bits(y), 0, "the other value");
+    fine(muharrir_history_record(&h, "inspector", "set_transform", "{\"x\":0.7071067811865476,\"y\":0.0}", 0),
+      "record");
+    fine(muharrir_history_record(&h, "hierarchy", "reparent", "{\"child\":5,\"parent\":1}", 0), "record");
+    assert_eq(muharrir_history_len(&h), 2, "two actions");
+    assert_eq(muharrir_history_verify(&h), 1, "intact");
+    muharrir_history_undo(&h);
+    muharrir_history_undo(&h);
+    assert_eq(muharrir_history_cursor(&h), 0, "both undone");
+    muharrir_history_redo(&h);
+    assert_eq(muharrir_history_cursor(&h), 1, "one redone");
+    muharrir_history_drop(&h);
+
+    test_group("command_with_audit_trail");
+    muharrir_history_init(&h);
+    var value = 0;
+    var commands: MuharrirCommandHistory;
+    muharrir_command_history_init(&commands);
+    var i = 0;
+    while (i < 2) {
+        var c: MuharrirCommand;
+        inc(&c);
+        fine(muharrir_command_history_execute(&commands, &c, &value), "execute");
+        fine(muharrir_history_record(&h, "command", "increment", "{\"value\":1}", 0), "record");
+        i = i + 1;
+    }
+    assert_eq(value, 2, "applied twice");
+    assert_eq(muharrir_command_history_undo_count(&commands), 2, "two to undo");
+    assert_eq(muharrir_history_len(&h), 2, "two in the trail");
+    assert_eq(muharrir_history_verify(&h), 1, "intact");
+    muharrir_command_history_drop(&commands);
+    return muharrir_history_drop(&h);
+}
+
+fn parent_of(ctx, id, out): i64 {
+    store64(out, 1);
+    return id > 1;
+}
+fn node_name(ctx, id): Str { return _muharrir_empty(); }
+
+fn test_hierarchy_and_hw(): i64 {
+    test_group("hierarchy_with_inspector");
+    var ids: i64[3];
+    ids[0] = 1;
+    ids[1] = 2;
+    ids[2] = 3;
+    var h: MuharrirHierarchy;
+    muharrir_hierarchy_init(&h);
+    fine(muharrir_hierarchy_build(&h, &ids, 3, &parent_of, &node_name, 0), "build");
+    assert_eq(muharrir_hierarchy_len(&h), 3, "three nodes");
+    assert_eq(muharrir_node_depth(muharrir_hierarchy_at(&h, 0)), 0, "a root");
+    muharrir_hierarchy_drop(&h);
+
+    test_group("hardware_detection_works");
+    var p: MuharrirHardware;
+    fine(muharrir_hw_detect(&p), "detect");
+    assert_gt(str_len(muharrir_hw_device_name(&p)), 0, "a name");
+    return muharrir_hw_drop(&p);
+}
+
+# Sets the value of the first property, and keeps the old one: its data is two MuharrirTexts, the new value first.
+fn set_swap(d, sheet: *MuharrirPropertySheet): i64 {
+    var old: MuharrirText;
+    var at = muharrir_sheet_at(sheet, 0) + offsetof(MuharrirProperty, value);
+    memcpy(&old, at, sizeof(MuharrirText));
+    memcpy(at, d, sizeof(MuharrirText));
+    memcpy(d, &old, sizeof(MuharrirText));
+    return 0;
+}
+fn set_says(d): cstring { return "set value"; }
+fn set_drop(d): i64 { return _muharrir_text_drop(_muharrir_as_text(d)); }
+var set_ops[4];
+
+fn test_command_and_inspector(): i64 {
+    test_group("command_modifies_inspector");
+    var sheet: MuharrirPropertySheet;
+    muharrir_sheet_init(&sheet);
+    fine(muharrir_sheet_push(&sheet, "Transform", "x", "0.0"), "push");
+    ops(&set_ops, &set_swap, &set_swap, &set_says);
+    var t: *MuharrirCommandOps = as_ops(&set_ops);
+    t.drop = &set_drop;
+    var other: MuharrirText;
+    fine(_muharrir_text_set(&other, "5.0"), "the new value");
+    var c: MuharrirCommand;
+    c.data = &other;
+    c.ops = as_ops(&set_ops);
+    var h: MuharrirCommandHistory;
+    muharrir_command_history_init(&h);
+    fine(muharrir_command_history_execute(&h, &c, &sheet), "execute");
+    says(muharrir_property_value(muharrir_sheet_at(&sheet, 0)), "5.0", "set");
+    fine(muharrir_command_history_undo(&h, &sheet, 0), "undo");
+    says(muharrir_property_value(muharrir_sheet_at(&sheet, 0)), "0.0", "undone");
+    fine(muharrir_command_history_redo(&h, &sheet, 0), "redo");
+    says(muharrir_property_value(muharrir_sheet_at(&sheet, 0)), "5.0", "redone");
+    muharrir_command_history_drop(&h);
+    return muharrir_sheet_drop(&sheet);
+}
+
+fn full(d, target): i64 { return DISK_FULL; }
+fn save_says(d): cstring { return "save"; }
+var fail_ops[4];
+
+fn test_command_and_others(): i64 {
+    var h: MuharrirCommandHistory;
+    var c: MuharrirCommand;
+    var value = 0;
+    test_group("command_failure_logs_notification");
+    ops(&fail_ops, &full, &full, &save_says);
+    c.data = 0;
+    c.ops = as_ops(&fail_ops);
+    muharrir_command_history_init(&h);
+    var l: MuharrirNotificationLog;
+    muharrir_notification_log_init(&l);
+    if (muharrir_command_history_execute(&h, &c, &value) == DISK_FULL) {
+        fine(muharrir_notification_log_push(&l, "Command failed: disk full", MUHARRIR_SEVERITY_ERROR, "editor"),
+          "push");
+    }
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    fine(muharrir_notification_log_by_severity(&l, MUHARRIR_SEVERITY_ERROR, &out), "by_severity");
+    assert_eq(out.len, 1, "one error");
+    says(muharrir_notification_message(_muharrir_buf_at(&out, 0)), "Command failed: disk full", "that says why");
+    muharrir_buf_drop(&out);
+    muharrir_notification_log_drop(&l);
+
+    test_group("dirty_tracks_command_execution");
+    var d: MuharrirDirtyState;
+    muharrir_dirty_init(&d);
+    inc(&c);
+    fine(muharrir_command_history_execute(&h, &c, &value), "execute");
+    muharrir_dirty_mark(&d);
+    assert_eq(muharrir_dirty_is_dirty(&d), 1, "an edit");
+    muharrir_dirty_mark_clean(&d);
+    assert_eq(muharrir_dirty_is_clean(&d), 1, "a save");
+    fine(muharrir_command_history_undo(&h, &value, 0), "undo");
+    muharrir_dirty_mark(&d);
+    assert_eq(muharrir_dirty_is_dirty(&d), 1, "an undo is an edit");
+    assert_eq(muharrir_dirty_changes_since_save(&d), 1, "one");
+    return muharrir_command_history_drop(&h);
+}
+
+fn test_selection_and_inspector(): i64 {
+    test_group("selection_drives_inspector");
+    var s: MuharrirSelection;
+    muharrir_selection_init(&s, 0);
+    fine(muharrir_selection_select(&s, 42), "select");
+    var sheet: MuharrirPropertySheet;
+    muharrir_sheet_init(&sheet);
+    var id = 0;
+    if (muharrir_selection_primary(&s, &id) == 1) {
+        var text: MuharrirBuf;
+        muharrir_buf_init(&text);
+        fine(_muharrir_buf_int(&text, id), "the id");
+        fine(muharrir_sheet_push(&sheet, "Entity", "id", muharrir_buf_str(&text)), "push");
+        fine(muharrir_sheet_push(&sheet, "Transform", "position", "(0, 0, 0)"), "push");
+        muharrir_buf_drop(&text);
+    }
+    assert_eq(muharrir_sheet_len(&sheet), 2, "two properties");
+    says(muharrir_property_value(muharrir_sheet_at(&sheet, 0)), "42", "of the one selected");
+    muharrir_selection_clear(&s);
+    assert_eq(muharrir_selection_primary(&s, &id), 0, "none is");
+    muharrir_sheet_drop(&sheet);
+    return muharrir_selection_drop(&s);
+}
+
+# A program's preferences: its recent files and a scale.
+struct AppPrefs { recent: MuharrirRecentFiles; scale; }
+
+fn recent_of(p: *AppPrefs): *MuharrirRecentFiles { return p; }
+
+fn app_to_json(p: *AppPrefs, out: *MuharrirBuf): i64 {
+    return _muharrir_buf_cstr(out, "{\"recent\":") | muharrir_recent_to_json(recent_of(p), out)
+    | _muharrir_buf_cstr(out, ",\"scale\":") | _muharrir_buf_int(out, p.scale) | _muharrir_buf_cstr(out, "}");
+}
+
+# The scale is read first, and then the recent files from the member's own text.
+fn app_from_json(p: *AppPrefs, text: Str, err: *MuharrirError): i64 {
+    var r: MuharrirJson;
+    var v = _muharrir_json_struct(&r, _muharrir_json_open(&r, text, err), 2);
+    var files = _muharrir_json_field(&r, v, 0, "recent");
+    var scale = _muharrir_json_u64(&r, _muharrir_json_field(&r, v, 1, "scale"));
+    if (r.code == MUHARRIR_ERR_NONE) {
+        var part: Str = bayan_json_v_build(files);
+        r.code = muharrir_recent_from_json(recent_of(p), part, err);
+        p.scale = scale;
+    }
+    return _muharrir_json_close(&r);
+}
+
+fn test_recent_and_prefs(): i64 {
+    test_group("recent_files_in_preferences");
+    var p: AppPrefs;
+    var q: AppPrefs;
+    muharrir_recent_init_with(recent_of(&p), 5);
+    muharrir_recent_init(recent_of(&q));
+    p.scale = 125;
+    q.scale = 0;
+    fine(muharrir_recent_add(recent_of(&p), "/projects/game.salai"), "add");
+    fine(muharrir_recent_add(recent_of(&p), "/projects/demo.salai"), "add");
+    var name = test_scratch("muharrir_integration");
+    fine(muharrir_prefs_save(str_from(name), &p, &app_to_json, 0), "save");
+    fine(muharrir_prefs_load(str_from(name), &q, &app_from_json, 0), "load");
+    assert_eq(muharrir_recent_len(recent_of(&q)), 2, "two files");
+    says(muharrir_recent_most_recent(recent_of(&q)), "/projects/demo.salai", "the newest");
+    assert_eq(q.scale, 125, "the scale");
+    assert_eq(xunlink(name), 0, "the file is gone");
+    muharrir_recent_drop(recent_of(&p));
+    return muharrir_recent_drop(recent_of(&q));
+}
+
+fn main(): i64 {
+    begin();
+    test_expr_and_inspector();
+    test_history();
+    test_hierarchy_and_hw();
+    test_command_and_inspector();
+    test_command_and_others();
+    test_selection_and_inspector();
+    test_recent_and_prefs();
+    kept_by_libro = 3;
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

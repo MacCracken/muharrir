@@ -1,0 +1,250 @@
+# expr.fcyr — random expressions through the evaluator, under `cyrius fuzz --poison=ab --bounds`.
+#
+# One text in two is made by the grammar, and (E), -(-(E)), 1*(E), (E)/1 and (E)+0 have to give the f64 that E gives:
+# none of these steps rounds. The other texts are such ones with a few bytes changed, or random bytes. A text that fails
+# gives a reason and leaves the output as it was; the same text gives the same answer twice; memory that runs out costs
+# no more than the error's text; none leaves a block behind; and the heap does not grow with the number of texts.
+
+include "lib/abaco.cyr"
+include "src/owned.cyr"
+include "src/error.cyr"
+include "src/logging.cyr"
+include "src/expr.cyr"
+
+const ROUNDS = 6000;
+const ROOM = 1400;
+const UNTOUCHED = 0x7FF8DEADBEEF0000;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var valued = 0;
+var refused = 0;
+
+var line[ROOM];                                   # the text being made
+var len = 0;
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and shows its text the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) {
+        print(what, strlen(what));
+        print(": ", 2);
+        print(&line, len);
+        print("\n", 1);
+    }
+    return 0;
+}
+
+fn add(s: cstring): i64 {
+    var n = strlen(s);
+    if (len + n <= ROOM) {
+        memcpy(&line + len, s, n);
+        len = len + n;
+    }
+    return 0;
+}
+
+fn number(): i64 {
+    var digits[32];
+    store8(&digits + fmt_int_buf(below(40), &digits), 0);
+    match below(12) {
+        0 => { return add("0.1"); }
+        1 => { return add("pi"); }
+        2 => { return add("e"); }
+        3 => { return add("tau"); }
+        4 => { return add("1e-7"); }
+        5 => { return add("2.5E3"); }
+        6 => { return add("0.0625"); }
+        7 => { return add("123456789.125"); }
+        _ => { }
+    }
+    return add(&digits);
+}
+
+fn function(): cstring {
+    match below(24) {
+        0 => { return "sqrt("; }
+        1 => { return "sin("; }
+        2 => { return "cos("; }
+        3 => { return "tan("; }
+        4 => { return "exp("; }
+        5 => { return "ln("; }
+        6 => { return "log10("; }
+        7 => { return "log2("; }
+        8 => { return "abs("; }
+        9 => { return "floor("; }
+        10 => { return "ceil("; }
+        11 => { return "round("; }
+        12 => { return "atan("; }
+        13 => { return "asin("; }
+        14 => { return "acos("; }
+        15 => { return "sinh("; }
+        16 => { return "cosh("; }
+        17 => { return "tanh("; }
+        18 => { return "cbrt("; }
+        19 => { return "sign("; }
+        20 => { return "min(1,"; }
+        21 => { return "max(2,"; }
+        22 => { return "atan2(3,"; }
+        _ => { return "mean(1,2,"; }
+    }
+    return "";
+}
+
+# Adds an expression to the line, `depth` operators or calls deep at the most, in parentheses unless it is a number or a
+# call: so it stands for the same number wherever it is put.
+fn make(depth): i64 {
+    if (depth == 0 || below(4) == 0) { return number(); }
+    if (below(3) == 0) {
+        add(function());
+        make(depth - 1);
+        return add(")");
+    }
+    add("(");
+    make(depth - 1);
+    match below(9) {
+        0 => { add("-"); }
+        1 => { add(" - "); }
+        2 => { add("*"); }
+        3 => { add(" / "); }
+        4 => { add("/"); }
+        5 => { add("%"); }
+        6 => { add("^2+"); }
+        7 => { add("^(1/2)-"); }
+        _ => { add("+"); }
+    }
+    make(depth - 1);
+    return add(")");
+}
+
+# Changes up to four bytes of the line, or makes it random bytes.
+fn damage(): i64 {
+    if (below(8) == 0) {
+        len = below(60);
+        var i = 0;
+        while (i < len) {
+            store8(&line + i, below(256));
+            i = i + 1;
+        }
+        return 0;
+    }
+    var edits = 1 + below(4);
+    while (edits > 0) {
+        var at = below(len + 1);
+        var what = below(4);
+        var c = load8("()+-*/%^!,.0123456789eE pisnqrt" + below(31));
+        if (below(8) == 0) { c = below(256); }
+        if (what == 0 && at < len) { store8(&line + at, c); }
+        if (what == 1 && at < len) {
+            memmove(&line + at, &line + at + 1, len - at - 1);
+            len = len - 1;
+        }
+        if (what == 2 && len < ROOM) {
+            memmove(&line + at + 1, &line + at, len - at);
+            store8(&line + at, c);
+            len = len + 1;
+        }
+        if (what == 3 && below(4) == 0) { len = at; }
+        edits = edits - 1;
+    }
+    return 0;
+}
+
+# Evaluates `<before><the line><after>`. Returns the code, and the value's bits at `out`.
+fn value(before: cstring, after: cstring, out): i64 {
+    var text[ROOM + 100];
+    var n = strlen(before);
+    memcpy(&text, before, n);
+    memcpy(&text + n, &line, len);
+    memcpy(&text + n + len, after, strlen(after));
+    var t: MuharrirText;
+    t.data = &text;
+    t.len = n + len + strlen(after);
+    store64(out, UNTOUCHED);
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    var e = muharrir_eval_f64(_muharrir_text_str(&t), out, &err);
+    expect(err.code == e, "the error's code is the one returned");
+    if (e == MUHARRIR_ERR_NONE) {
+        expect((load64(out) >> 52 & 2047) != 2047, "a value is finite");
+        expect(load64(out) != 0x8000000000000000, "a value is never -0");
+    } else {
+        expect(load64(out) == UNTOUCHED, "a failure leaves the output");
+        var b: MuharrirBuf;
+        muharrir_buf_init(&b);
+        expect(muharrir_error_display(&err, &b) == MUHARRIR_ERR_NONE && b.len > 0, "a failure says why");
+        muharrir_buf_drop(&b);
+    }
+    muharrir_error_drop(&err);
+    return e;
+}
+
+# 1 when `<before><the line><after>` is the value `want`.
+fn same(before: cstring, after: cstring, want): i64 {
+    var got = 0;
+    return value(before, after, &got) == MUHARRIR_ERR_NONE && got == want;
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();                           # fl_live_count counts only then
+    var live = fl_live_count();
+    var i = 0;
+    while (i < ROUNDS) {
+        len = 0;
+        make(1 + below(4));
+        var whole = len < 900;
+        if (below(2) == 0) {
+            damage();
+            whole = 0;
+        }
+        var v = 0;
+        var w = 0;
+        var e = value("", "", &v);
+        expect(value("", "", &w) == e && v == w, "the same text gives the same answer");
+        if (e == MUHARRIR_ERR_NONE) { valued = valued + 1; }
+        else { refused = refused + 1; }
+        if (whole == 1 && e == MUHARRIR_ERR_NONE) {
+            match below(6) {
+                0 => { expect(same("(", ")", v), "(E) = E"); }
+                1 => { expect(same("-(-(", "))", v), "-(-E) = E"); }
+                2 => { expect(same("1*(", ")", v), "1 E = E"); }
+                3 => { expect(same("(", ")/1", v), "E / 1 = E"); }
+                4 => { expect(same("(", ")+0", v), "E + 0 = E"); }
+                _ => { expect(same("0*(", ")", 0), "0 E = 0"); }
+            }
+        }
+        if (below(4) == 0) {
+            fl_fail_after(below(20));
+            var t: MuharrirText;
+            t.data = &line;
+            t.len = len;
+            w = UNTOUCHED;
+            var g = muharrir_eval_f64(_muharrir_text_str(&t), &w, 0);
+            fl_fail_after(-1);
+            expect(g == e && w == v, "the same without memory for the error's text");
+        }
+        expect(fl_live_count() == live, "no block is left");
+        live = fl_live_count();
+        i = i + 1;
+    }
+    println_int(valued);
+    println(" had a value");
+    println_int(refused);
+    println(" were refused");
+    if (valued < ROUNDS / 3 || refused < ROUNDS / 6) { println("the texts are not what they should be"); return 1; }
+    expect(alloc_used() < 1048576, "the evaluator is kept, not made again");
+    if (bad != 0) { println("promises were broken"); return 1; }
+    return 0;
+}
+var r = main();
+sys_exit_group(r);

@@ -1,0 +1,181 @@
+# hw.tcyr — the bundle muharrir-hw: 0.24.0's 9 tests of its `hw`, the device names, and the JSON, on ai-hwaccel.
+
+include "lib/fs.cyr"
+include "lib/args.cyr"
+include "lib/thread.cyr"
+include "lib/process.cyr"
+include "lib/ai-hwaccel.cyr"
+include "tests/core.cyr"
+include "src/hw.cyr"
+
+const GIB = 1073741824;
+
+# A profile of a registry with these devices, 0 for none.
+fn of(p: *MuharrirHardware, a, b): i64 {
+    var v = vec_new();
+    if (a != 0) { vec_push(v, a); }
+    if (b != 0) { vec_push(v, b); }
+    return fine(muharrir_hw_from_registry(p, registry_from_profiles(v)), "from_registry");
+}
+
+# Checks what a profile says, and drops it.
+fn has(p: *MuharrirHardware, quality, gpu, bytes, count, name: cstring, what): i64 {
+    assert_eq(muharrir_hw_quality(p), quality, what);
+    assert_eq(muharrir_hw_has_gpu(p), gpu, what);
+    assert_eq(muharrir_hw_gpu_memory_bytes(p), bytes, what);
+    assert_eq(muharrir_hw_accelerator_count(p), count, what);
+    says(muharrir_hw_device_name(p), name, what);
+    return muharrir_hw_drop(p);
+}
+
+fn test_profiles(): i64 {
+    var p: MuharrirHardware;
+    test_group("default_profile, quality_tier_display");
+    fine(muharrir_hw_init(&p), "init");
+    has(&p, MUHARRIR_QUALITY_MEDIUM, 0, 0, 0, "Unknown", "before it has looked");
+    assert_streq(muharrir_quality_name(MUHARRIR_QUALITY_LOW), "Low", "Low");
+    assert_streq(muharrir_quality_name(MUHARRIR_QUALITY_MEDIUM), "Medium", "Medium");
+    assert_streq(muharrir_quality_name(MUHARRIR_QUALITY_HIGH), "High", "High");
+    assert_streq(muharrir_quality_name(MUHARRIR_QUALITY_ULTRA), "Ultra", "Ultra");
+
+    test_group("classify_boundaries");
+    assert_eq(_muharrir_quality_of(0), MUHARRIR_QUALITY_MEDIUM, "0");
+    assert_eq(_muharrir_quality_of(4 * GIB - 1), MUHARRIR_QUALITY_MEDIUM, "a byte less than 4 GiB");
+    assert_eq(_muharrir_quality_of(4 * GIB), MUHARRIR_QUALITY_HIGH, "4 GiB");
+    assert_eq(_muharrir_quality_of(8 * GIB - 1), MUHARRIR_QUALITY_HIGH, "a byte less than 8 GiB");
+    assert_eq(_muharrir_quality_of(8 * GIB), MUHARRIR_QUALITY_ULTRA, "8 GiB");
+    assert_eq(_muharrir_quality_of(-1), MUHARRIR_QUALITY_ULTRA, "2^64 − 1");
+
+    test_group("empty_registry_and_cpu_only_are_low");
+    of(&p, 0, 0);
+    has(&p, MUHARRIR_QUALITY_LOW, 0, 0, 0, "CPU", "nothing");
+    of(&p, profile_cpu(64 * GIB), 0);
+    has(&p, MUHARRIR_QUALITY_LOW, 0, 0, 0, "CPU", "a CPU");
+
+    test_group("ai_accelerator_is_not_a_gpu");
+    of(&p, profile_cpu(64 * GIB), profile_tpu(0, 4, TPU_V5P));
+    has(&p, MUHARRIR_QUALITY_LOW, 0, 0, 1, "TPU v5p (device 0, 4 chips)", "a TPU");
+    var gpu = profile_cuda(0, 6 * GIB);
+    profile_set_device_name(gpu, "Test GPU");
+    of(&p, profile_tpu(0, 4, TPU_V5P), gpu);
+    has(&p, MUHARRIR_QUALITY_HIGH, 1, 6 * GIB, 2, "Test GPU", "with both the GPU decides");
+
+    test_group("gpu_memory_is_not_pooled_for_the_tier");
+    of(&p, profile_cuda(0, 4 * GIB), profile_cuda(1, 4 * GIB));
+    has(&p, MUHARRIR_QUALITY_HIGH, 1, 8 * GIB, 2, "CUDA GPU (device 1)", "two of 4 GiB, the last of them named");
+    of(&p, profile_cuda(0, 5 * GIB), profile_rocm(1, 4 * GIB));
+    has(&p, MUHARRIR_QUALITY_HIGH, 1, 9 * GIB, 2, "CUDA GPU (device 0)", "the one with more memory named");
+    of(&p, profile_cuda(0, -1), profile_cuda(1, 4 * GIB));
+    has(&p, MUHARRIR_QUALITY_ULTRA, 1, -1, 2, "CUDA GPU (device 0)", "a sum that stops at 2^64 − 1");
+
+    test_group("unavailable_gpu_is_ignored");
+    gpu = profile_cuda(0, 24 * GIB);
+    profile_set_available(gpu, 0);
+    of(&p, profile_cpu(16 * GIB), gpu);
+    has(&p, MUHARRIR_QUALITY_LOW, 0, 0, 0, "CPU", "a GPU that is not available");
+
+    test_group("detect_returns_valid");
+    fine(muharrir_hw_detect(&p), "detect");
+    assert_gt(str_len(muharrir_hw_device_name(&p)), 0, "a name");
+    return muharrir_hw_drop(&p);
+}
+
+fn named(d, want: cstring): i64 {
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    fine(_muharrir_device_name(d, &out), want);
+    says(muharrir_buf_str(&out), want, want);
+    return muharrir_buf_drop(&out);
+}
+
+fn test_names(): i64 {
+    test_group("devices without a name of their own, as the Rust ai-hwaccel shows them");
+    named(profile_new(ACCEL_CPU, 0, 0), "CPU");
+    named(profile_new(ACCEL_METAL, 0, 0), "Metal GPU");
+    named(profile_new(ACCEL_APPLE_NPU, 0, 0), "Apple Neural Engine");
+    named(profile_new(ACCEL_INTEL_NPU, 0, 0), "Intel NPU");
+    named(profile_rocm(3, 0), "ROCm GPU (device 3)");
+    named(profile_new(ACCEL_VULKAN, 1, 0), "Vulkan GPU (device 1)");
+    named(profile_new(ACCEL_QUALCOMM, 0, 0), "Qualcomm Cloud AI 100 (device 0)");
+    named(profile_gaudi(2, GAUDI3), "Intel Gaudi3 (device 2)");
+    return named(profile_neuron(0, NEURON_TRAINIUM, 2), "AWS Trainium (device 0, 2 cores)");
+}
+
+fn shown(bytes, want: cstring): i64 {
+    var p: MuharrirHardware;
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    fine(muharrir_hw_init(&p), want);
+    p.gpu_memory_bytes = bytes;
+    fine(muharrir_hw_gpu_memory_display(&p, &out), want);
+    says(muharrir_buf_str(&out), want, want);
+    muharrir_buf_drop(&out);
+    return muharrir_hw_drop(&p);
+}
+
+fn test_display(): i64 {
+    test_group("gpu_memory_display");
+    shown(0, "N/A");
+    shown(8 * GIB, "8.0 GiB");
+    shown(GIB / 2, "512 MiB");
+    shown(1, "0 MiB");
+    shown(GIB / 2048, "0 MiB");                   # half a MiB, a tie, to 0
+    shown(3 * GIB / 2048, "2 MiB");               # one and a half, to 2
+    shown(GIB - 1, "1024 MiB");
+    shown(GIB, "1.0 GiB");
+    shown(GIB + GIB / 4, "1.2 GiB");              # 1.25, a tie, to the even 2
+    shown(GIB + 3 * (GIB / 4), "1.8 GiB");        # 1.75, a tie, to the even 8
+    shown(2 * GIB - 1, "2.0 GiB");
+    # 8388608.25 GiB and a byte: 0.24.0 rounds the bytes to an f64 first, loses the byte, and shows the tie's 8388608.2.
+    shown((1 << 53) + GIB / 4 + 1, "8388608.3 GiB");
+    return shown(-1, "17179869184.0 GiB");
+}
+
+fn test_json(): i64 {
+    test_group("a profile in JSON, as serde writes and reads it");
+    var p: MuharrirHardware;
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    of(&p, profile_cuda(0, 8 * GIB), 0);
+    fine(muharrir_hw_to_json(&p, &out), "to_json");
+    var text: cstring = "{\"quality\":\"Ultra\",\"has_gpu\":true,\"gpu_memory_bytes\":8589934592,"
+        + "\"device_name\":\"CUDA GPU (device 0)\",\"accelerator_count\":1}";
+    wrote(&out, text, "the JSON");
+    muharrir_hw_drop(&p);
+    fine(muharrir_hw_from_json(&p, str_from(text), 0), "from_json");
+    has(&p, MUHARRIR_QUALITY_ULTRA, 1, 8 * GIB, 1, "CUDA GPU (device 0)", "read back");
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    muharrir_hw_from_json(&p, "{\"quality\":\"Best\",\"has_gpu\":true}", &err);
+    fails(&err, MUHARRIR_ERR_JSON, "json error: quality: not one of its names", "a tier that is none");
+
+    test_group("a profile that is read over another");
+    var live = fl_live_count();
+    fine(muharrir_hw_init(&p), "init");
+    var refused = 0;
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 20) {
+        says(muharrir_hw_device_name(&p), "Unknown", "the old one stays");
+        assert_eq(muharrir_hw_accelerator_count(&p), 0, "whole");
+        fl_fail_after(refused);
+        e = muharrir_hw_from_json(&p, str_from(text), 0);
+        fl_fail_after(-1);
+        refused = refused + 1;
+    }
+    fine(e, "read once there is enough");
+    assert_gt(refused, 1, "after refusals");
+    has(&p, MUHARRIR_QUALITY_ULTRA, 1, 8 * GIB, 1, "CUDA GPU (device 0)", "the new one");
+    assert_eq(fl_live_count(), live, "nothing is left");
+    return muharrir_buf_drop(&out);
+}
+
+fn main(): i64 {
+    begin();
+    test_profiles();
+    test_names();
+    test_display();
+    test_json();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

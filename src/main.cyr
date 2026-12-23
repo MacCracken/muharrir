@@ -1,0 +1,13 @@
+# muharrir — Cyrius port
+# The scaffold binary: it links no library module.
+
+# Entry point: prints a ready line; its return value is the exit status.
+fn main() {
+    alloc_init();
+    println("muharrir ready");
+    return 0;
+}
+
+var r = main();
+# sys_exit_group, not syscall(SYS_EXIT, ...), which ends the calling thread alone.
+sys_exit_group(r);

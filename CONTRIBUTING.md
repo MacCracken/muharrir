@@ -10,11 +10,11 @@ workflow, coding standards, and review process.
 git clone https://github.com/MacCracken/muharrir.git
 cd muharrir
 
-# Ensure you have the correct toolchain (see rust-toolchain.toml)
-rustup show
+# The toolchain, at the version that cyrius.cyml pins
+curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | CYRIUS_VERSION=6.7.24 sh
 
-# Run the full local CI suite
-make check
+# Every suite
+cyrius test
 ```
 
 ## Pull Request Process
@@ -25,39 +25,39 @@ make check
    test.
 4. **Run CI locally** before pushing:
    ```bash
-   make check        # fmt + clippy + test + audit
+   cyrius distlib --all   # after a change in src/; its exit code 1 is expected (see cyrius.cyml)
+   bash scripts/gates.sh  # what CI runs
    ```
+   It uses Python 3 with libmpfr for the reference, qemu for aarch64 and wine for Windows, and says so where one is missing.
 5. **Open a PR** against `main` with a clear description of the change.
 6. **Address review feedback** — maintainers may request changes before merging.
 
 ## Code Style
 
-- Follow `rustfmt` defaults (enforced by CI).
-- Zero clippy warnings (`cargo clippy --all-features --all-targets -- -D warnings`).
-- Public API items must have doc comments.
-- Use `#[inline]` on small, hot-path functions.
-- Use `#[non_exhaustive]` on public enums.
-- Use `#[must_use]` on pure functions and constructors.
-- Prefer `write!` over `format!`, `Cow` over clone.
-- Feature-gate optional dependencies.
+- `cyrius fmt` and `cyrius lint` are clean, and every public function has a comment above it.
+- Public names start with `muharrir_`, `Muharrir` or `MUHARRIR_`, internal ones with `_`.
+- Use `#must_use` where the result is all that a function does.
+- A function that allocates can fail: it returns a code and leaves its arguments as they were.
+- A dependency that not every program needs goes into a bundle of its own.
+
+## Accuracy
+
+Every result is the exact one rounded once, on every target. That limit is never raised. An expected value comes from
+mathematics or a cited source, never from a run of the library: see [ADR 0001](docs/adr/0001-cyrius-port.md) and
+[getting started](docs/guides/getting-started.md#changing-a-function-that-computes). Expressions are abaco's: what misses there is
+listed in `tests/golden/expr-open.txt` and repaired in abaco, not here.
 
 ## Testing Requirements
 
-- All public API changes must include unit tests.
-- Integration tests go in `tests/`.
-- Benchmarks go in `benches/` and should be run before/after performance-sensitive
-  changes.
-- Target: maintain or improve code coverage on every PR.
+- All changes to public functions come with tests, in `tests/<module>.tcyr`.
+- Benchmarks go in `tests/*.bcyr` and are run before and after performance-sensitive changes.
+- Target: maintain or improve coverage on every PR.
 
 ```bash
-# Run tests
-cargo test --all-features
-
-# Run benchmarks
-make bench
-
-# Generate coverage report
-make coverage
+cyrius test                        # the suites
+cyrius bench tests                 # the benchmarks
+cyrius fuzz --poison=ab tests      # the fuzzers
+cyrius coverage --exec --min 80    # coverage
 ```
 
 ## Commit Messages
@@ -65,7 +65,7 @@ make coverage
 Use clear, imperative-mood commit messages:
 
 ```
-add Selection::select_range for shift-click support
+add muharrir_selection_select_range for shift-click support
 
 fix primary index drift after toggle removal
 ```

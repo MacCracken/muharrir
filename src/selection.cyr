@@ -1,0 +1,366 @@
+# selection.cyr — which items are selected in an editor, and which panels are shown (0.24.0's `selection`).
+
+# ── the selection ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The selected items in the order they were selected, none twice. An item is a word: an id, or an address of what the
+# program keeps. `eq(a, b)` says whether two are the same item; with 0 for it, equal words are. `primary` is the place
+# of the item selected last, for the inspector, and -1 when there is none.
+struct MuharrirSelection { items: MuharrirBuf; primary; eq; }
+
+# The items' buffer inside `s`.
+#must_use
+fn _muharrir_selection_items(s: *MuharrirSelection): *MuharrirBuf {
+    var p = s;
+    return p + offsetof(MuharrirSelection, items);
+}
+
+# Makes `s` an empty selection whose items `eq` compares, or 0.
+fn muharrir_selection_init(s: *MuharrirSelection, eq): i64 {
+    s.primary = -1;
+    s.eq = eq;
+    return muharrir_buf_init(_muharrir_selection_items(s));
+}
+
+# Frees what `s` holds and leaves it empty. The items are the program's.
+fn muharrir_selection_drop(s: *MuharrirSelection): i64 {
+    s.primary = -1;
+    return muharrir_buf_drop(_muharrir_selection_items(s));
+}
+
+# Where `item` is in `s`, or -1.
+#must_use
+fn _muharrir_selection_find(s: *MuharrirSelection, item): i64 {
+    var i = 0;
+    var n = s.items.len;
+    var p = s.items.ptr;
+    if (s.eq == 0) {
+        while (i < n) {
+            if (load64(p + 8 * i) == item) { return i; }
+            i = i + 1;
+        }
+        return -1;
+    }
+    while (i < n) {
+        if (fncall2(s.eq, load64(p + 8 * i), item) != 0) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# Logs what `s` holds after a change, and returns `e`.
+fn _muharrir_selection_done(s: *MuharrirSelection, what: cstring, e): i64 {
+    #ifdef MUHARRIR_LOGGING
+    if (e == MUHARRIR_ERR_NONE) {
+        _muharrir_event(SK_DEBUG, "muharrir::selection", what, "#count", s.items.len, 0, 0, 0, 0);
+    }
+    #endif
+    return e;
+}
+
+# Puts `item`, which is not in `s`, at the end and makes it the primary one.
+fn _muharrir_selection_push(s: *MuharrirSelection, item): i64 {
+    var e = _muharrir_buf_push(_muharrir_selection_items(s), item);
+    if (e == MUHARRIR_ERR_NONE) { s.primary = s.items.len - 1; }
+    return e;
+}
+
+# Takes item `i` out. When it was the primary one the last item becomes it.
+fn _muharrir_selection_take(s: *MuharrirSelection, i): i64 {
+    _muharrir_buf_remove(_muharrir_selection_items(s), i, 8);
+    if (i == s.primary) {
+        s.primary = s.items.len - 1;
+    } elif (i < s.primary) {
+        s.primary = s.primary - 1;
+    }
+    return 0;
+}
+
+# Makes `item` the whole selection. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `s` as it was, if memory is refused, as do
+# the other functions here that add an item.
+fn muharrir_selection_select(s: *MuharrirSelection, item): i64 {
+    return _muharrir_selection_done(s, "selection replaced", _muharrir_selection_set(s, &item, 1));
+}
+
+# Adds `item`, or removes it when it is selected: a click with Ctrl held.
+fn muharrir_selection_toggle(s: *MuharrirSelection, item): i64 {
+    var i = _muharrir_selection_find(s, item);
+    var e = MUHARRIR_ERR_NONE;
+    if (i >= 0) {
+        _muharrir_selection_take(s, i);
+    } else {
+        e = _muharrir_selection_push(s, item);
+    }
+    return _muharrir_selection_done(s, "selection toggled", e);
+}
+
+# Adds `item` without removing others, and makes it the primary one even if it was selected already.
+fn muharrir_selection_add(s: *MuharrirSelection, item): i64 {
+    var i = _muharrir_selection_find(s, item);
+    var e = MUHARRIR_ERR_NONE;
+    if (i >= 0) {
+        s.primary = i;
+    } else {
+        e = _muharrir_selection_push(s, item);
+    }
+    return _muharrir_selection_done(s, "selection add", e);
+}
+
+# Removes `item`, if it is selected.
+fn muharrir_selection_remove(s: *MuharrirSelection, item): i64 {
+    var i = _muharrir_selection_find(s, item);
+    if (i < 0) { return MUHARRIR_ERR_NONE; }
+    _muharrir_selection_take(s, i);
+    return _muharrir_selection_done(s, "selection remove", MUHARRIR_ERR_NONE);
+}
+
+# Selects nothing. The memory stays for the next items.
+fn muharrir_selection_clear(s: *MuharrirSelection): i64 {
+    var b: *MuharrirBuf = _muharrir_selection_items(s);
+    b.len = 0;
+    s.primary = -1;
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::selection", "selection cleared", 0, 0, 0, 0, 0, 0);
+    #endif
+    return MUHARRIR_ERR_NONE;
+}
+
+# Makes the `n` words at `items` the whole selection, the first of each that come twice; the last kept is the primary
+# one. They must not lie in `s` itself.
+fn muharrir_selection_select_many(s: *MuharrirSelection, items, n): i64 {
+    return _muharrir_selection_done(s, "selection set", _muharrir_selection_set(s, items, n));
+}
+
+fn _muharrir_selection_set(s: *MuharrirSelection, items, n): i64 {
+    var b: *MuharrirBuf = _muharrir_selection_items(s);
+    var e = _muharrir_buf_reserve(b, n, 8);
+    if (e != MUHARRIR_ERR_NONE) { return e; }
+    b.len = 0;
+    var i = 0;
+    while (i < n) {
+        var item = load64(items + 8 * i);
+        if (_muharrir_selection_find(s, item) < 0) { e = _muharrir_buf_push(b, item); }
+        i = i + 1;
+    }
+    s.primary = b.len - 1;
+    return e;
+}
+
+# 1 when `item` is selected.
+#must_use
+fn muharrir_selection_contains(s: *MuharrirSelection, item): i64 { return _muharrir_selection_find(s, item) >= 0; }
+
+# Puts the primary item at `out` and returns 1, or returns 0 when nothing is selected.
+fn muharrir_selection_primary(s: *MuharrirSelection, out): i64 {
+    if (s.primary < 0) { return 0; }
+    store64(out, load64(s.items.ptr + 8 * s.primary));
+    return 1;
+}
+
+# Item `i`, 0 ≤ i < the length, in the order of selection.
+#must_use
+fn muharrir_selection_at(s: *MuharrirSelection, i): i64 { return load64(s.items.ptr + 8 * i); }
+
+# How many items are selected.
+#must_use
+fn muharrir_selection_len(s: *MuharrirSelection): i64 { return s.items.len; }
+
+# 1 when none is.
+#must_use
+fn muharrir_selection_is_empty(s: *MuharrirSelection): i64 { return s.items.len == 0; }
+
+# 1 when exactly one is.
+#must_use
+fn muharrir_selection_is_single(s: *MuharrirSelection): i64 { return s.items.len == 1; }
+
+# ── the panels ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A panel: its name, which it owns, and whether it is shown.
+struct MuharrirPanel { name: MuharrirText; visible; }
+
+# The panels of an editor, by name. They are kept in the order of their names' bytes, so that a file written from them
+# is the same each time (0.24.0's HashMap has no order).
+struct MuharrirPanelStates { panels: MuharrirBuf; }
+
+# The panels' buffer inside `p`.
+#must_use
+fn _muharrir_panels_buf(p: *MuharrirPanelStates): *MuharrirBuf { return p; }
+
+# Panel `i`.
+#must_use
+fn _muharrir_panels_at(p: *MuharrirPanelStates, i): *MuharrirPanel { return p.panels.ptr + sizeof(MuharrirPanel) * i; }
+
+# Makes `p` empty: no panel is registered. It allocates nothing.
+fn muharrir_panels_init(p: *MuharrirPanelStates): i64 { return muharrir_buf_init(_muharrir_panels_buf(p)); }
+
+# Frees every panel and leaves `p` empty.
+fn muharrir_panels_drop(p: *MuharrirPanelStates): i64 {
+    var i = 0;
+    while (i < p.panels.len) {
+        _muharrir_text_drop(_muharrir_as_text(_muharrir_panels_at(p, i)));
+        i = i + 1;
+    }
+    return muharrir_buf_drop(_muharrir_panels_buf(p));
+}
+
+# Where `name` is, or -1 minus the place it would take.
+#must_use
+fn _muharrir_panels_find(p: *MuharrirPanelStates, name: Str): i64 {
+    var lo = 0;
+    var hi = p.panels.len;
+    while (lo < hi) {
+        var mid = (lo + hi) / 2;
+        var side = _muharrir_str_cmp(_muharrir_text_str(_muharrir_panels_at(p, mid)), name);
+        if (side == 0) { return mid; }
+        if (side < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return -1 - lo;
+}
+
+# Registers the panel `name`, shown when `visible` is not 0; one that is registered already takes the new state. The
+# name is copied. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `p` as it was, if memory is refused.
+fn muharrir_panels_register(p: *MuharrirPanelStates, name: Str, visible): i64 {
+    var i = _muharrir_panels_find(p, name);
+    if (i < 0) {
+        i = -1 - i;
+        var b: *MuharrirBuf = _muharrir_panels_buf(p);
+        var e = _muharrir_buf_reserve(b, b.len + 1, sizeof(MuharrirPanel));
+        if (e != MUHARRIR_ERR_NONE) { return e; }
+        var text: MuharrirText;
+        e = _muharrir_text_set(&text, name);
+        if (e != MUHARRIR_ERR_NONE) { return e; }
+        var at = b.ptr + sizeof(MuharrirPanel) * i;
+        memmove(at + sizeof(MuharrirPanel), at, sizeof(MuharrirPanel) * (b.len - i));
+        memcpy(at, &text, sizeof(MuharrirText));
+        b.len = b.len + 1;
+    }
+    var panel: *MuharrirPanel = _muharrir_panels_at(p, i);
+    panel.visible = visible != 0;
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::selection", "panel registered", "panel", name, "?visible", visible, 0, 0);
+    #endif
+    return MUHARRIR_ERR_NONE;
+}
+
+# 1 when `name` is shown, 0 when it is hidden or not registered.
+#must_use
+fn muharrir_panels_is_visible(p: *MuharrirPanelStates, name: Str): i64 {
+    var i = _muharrir_panels_find(p, name);
+    if (i < 0) { return 0; }
+    return muharrir_panels_visible_at(p, i);
+}
+
+# Shows or hides `name`. Returns 1, or 0 with nothing changed when it is not registered.
+fn muharrir_panels_set_visible(p: *MuharrirPanelStates, name: Str, visible): i64 {
+    var i = _muharrir_panels_find(p, name);
+    if (i < 0) {
+        #ifdef MUHARRIR_LOGGING
+        _muharrir_event(SK_WARN, "muharrir::selection", "set_visible called on unregistered panel", "panel", name, 0,
+          0, 0, 0);
+        #endif
+        return 0;
+    }
+    var panel: *MuharrirPanel = _muharrir_panels_at(p, i);
+    panel.visible = visible != 0;
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::selection", "panel visibility changed", "panel", name, "?visible", visible, 0,
+      0);
+    #endif
+    return 1;
+}
+
+# Turns `name` over and returns its new state, or -1 when it is not registered.
+fn muharrir_panels_toggle(p: *MuharrirPanelStates, name: Str): i64 {
+    var i = _muharrir_panels_find(p, name);
+    if (i < 0) { return -1; }
+    var panel: *MuharrirPanel = _muharrir_panels_at(p, i);
+    panel.visible = 1 - panel.visible;
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::selection", "panel toggled", "panel", name, "?visible", panel.visible, 0, 0);
+    #endif
+    return panel.visible;
+}
+
+# How many panels are registered.
+#must_use
+fn muharrir_panels_len(p: *MuharrirPanelStates): i64 { return p.panels.len; }
+
+# 1 when none is.
+#must_use
+fn muharrir_panels_is_empty(p: *MuharrirPanelStates): i64 { return p.panels.len == 0; }
+
+# The name of panel `i`, 0 ≤ i < the length. It lasts until the panels are freed.
+#must_use
+fn muharrir_panels_name(p: *MuharrirPanelStates, i): Str { return _muharrir_text_str(_muharrir_panels_at(p, i)); }
+
+# 1 when panel `i` is shown.
+#must_use
+fn muharrir_panels_visible_at(p: *MuharrirPanelStates, i): i64 {
+    var panel: *MuharrirPanel = _muharrir_panels_at(p, i);
+    return panel.visible;
+}
+
+# Shows every panel.
+fn muharrir_panels_show_all(p: *MuharrirPanelStates): i64 { return _muharrir_panels_all(p, 1, "all panels shown"); }
+
+# Hides every panel.
+fn muharrir_panels_hide_all(p: *MuharrirPanelStates): i64 { return _muharrir_panels_all(p, 0, "all panels hidden"); }
+
+fn _muharrir_panels_all(p: *MuharrirPanelStates, visible, what: cstring): i64 {
+    var i = 0;
+    while (i < p.panels.len) {
+        var panel: *MuharrirPanel = _muharrir_panels_at(p, i);
+        panel.visible = visible;
+        i = i + 1;
+    }
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::selection", what, 0, 0, 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+# Appends the panels as `{"panels":{"<name>":<bool>,…}}`, by name. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `out` as it
+# was, if memory is refused.
+#must_use
+fn muharrir_panels_to_json(p: *MuharrirPanelStates, out: *MuharrirBuf): i64 {
+    var before = out.len;
+    var e = _muharrir_buf_cstr(out, "{\"panels\":{");
+    var i = 0;
+    while (i < p.panels.len) {
+        e = e | _muharrir_json_put_comma(out) | _muharrir_json_put_str(out, muharrir_panels_name(p, i))
+        | _muharrir_buf_cstr(out, ":") | _muharrir_json_put_bool(out, muharrir_panels_visible_at(p, i));
+        i = i + 1;
+    }
+    return _muharrir_json_wrote(out, before, e | _muharrir_buf_cstr(out, "}}"));
+}
+
+# Reads what muharrir_panels_to_json writes into `p`, which may hold panels: they are freed once the read has
+# succeeded. A name given twice takes its last state. `err` may be 0.
+fn muharrir_panels_from_json(p: *MuharrirPanelStates, text: Str, err: *MuharrirError): i64 {
+    var fresh: MuharrirPanelStates;
+    muharrir_panels_init(&fresh);
+    var r: MuharrirJson;
+    var v = _muharrir_json_struct(&r, _muharrir_json_open(&r, text, err), 1);
+    v = _muharrir_json_field(&r, v, 0, "panels");
+    if (r.code == MUHARRIR_ERR_NONE && bayan_json_v_is_obj(v) == 0) { _muharrir_json_not(&r, v, "expected an object"); }
+    var i = 0;
+    while (r.code == MUHARRIR_ERR_NONE && i < bayan_json_v_obj_len(v)) {
+        var visible = _muharrir_json_bool(&r, bayan_json_v_obj_val(v, i));
+        if (r.code == MUHARRIR_ERR_NONE) {
+            r.code = muharrir_panels_register(&fresh, _muharrir_text_str(bayan_json_v_obj_key(v, i)), visible);
+            if (r.code != MUHARRIR_ERR_NONE) { muharrir_error_set(err, r.code, _muharrir_empty()); }
+        }
+        i = i + 1;
+    }
+    var e = _muharrir_json_close(&r);
+    if (e != MUHARRIR_ERR_NONE) {
+        muharrir_panels_drop(&fresh);
+        return e;
+    }
+    muharrir_panels_drop(p);
+    memcpy(p, &fresh, sizeof(MuharrirPanelStates));
+    return e;
+}

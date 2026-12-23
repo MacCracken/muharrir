@@ -1,0 +1,457 @@
+# notification.cyr — toasts that go away by themselves, and a log of notifications that stays (0.24.0's `notification`).
+#
+# Times are nanoseconds of the monotonic clock, in an i64: 292 years. Each function that reads the clock has a twin,
+# named `_at`, that takes the time instead, for a program that draws a frame at one instant.
+
+enum MuharrirSeverity {
+    MUHARRIR_SEVERITY_INFO = 0;
+    MUHARRIR_SEVERITY_WARNING = 1;
+    MUHARRIR_SEVERITY_ERROR = 2;
+}
+
+const _MUHARRIR_SECOND = 1000000000;
+
+# How long a toast of this severity is shown: 3, 5 and 8 seconds.
+#must_use
+#pure
+fn muharrir_severity_default_duration(severity): i64 {
+    if (severity == MUHARRIR_SEVERITY_ERROR) { return 8 * _MUHARRIR_SECOND; }
+    if (severity == MUHARRIR_SEVERITY_WARNING) { return 5 * _MUHARRIR_SECOND; }
+    return 3 * _MUHARRIR_SECOND;
+}
+
+# "info", "warning" or "error".
+#must_use
+#pure
+fn muharrir_severity_name(severity): cstring {
+    if (severity == MUHARRIR_SEVERITY_ERROR) { return "error"; }
+    if (severity == MUHARRIR_SEVERITY_WARNING) { return "warning"; }
+    return "info";
+}
+
+# Its name in JSON: serde's, the variant's.
+#must_use
+#pure
+fn _muharrir_severity_variant(severity): cstring {
+    if (severity == MUHARRIR_SEVERITY_ERROR) { return "Error"; }
+    if (severity == MUHARRIR_SEVERITY_WARNING) { return "Warning"; }
+    return "Info";
+}
+
+# ── toasts ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A notification shown over the editor for a while. It owns its message, which is its first word pair, so a toast's
+# address is the message as a `Str`.
+struct MuharrirToast { message: MuharrirText; severity; created; duration; }
+
+# Makes `t` a toast that starts now and lasts as long as its severity says. The message is copied. Returns
+# MUHARRIR_ERR_OUT_OF_MEMORY, with `t` a toast without a message, if memory is refused.
+#must_use
+fn muharrir_toast_init(t: *MuharrirToast, message: Str, severity): i64 {
+    return muharrir_toast_init_with(t, message, severity, muharrir_severity_default_duration(severity));
+}
+
+# The same with a duration of its own; one below 0 is 0.
+#must_use
+fn muharrir_toast_init_with(t: *MuharrirToast, message: Str, severity, duration): i64 {
+    if (duration < 0) { duration = 0; }
+    t.severity = severity;
+    t.created = clock_now_ns();
+    t.duration = duration;
+    return _muharrir_text_set(_muharrir_toast_text(t), message);
+}
+
+# The message's record inside `t`.
+#must_use
+fn _muharrir_toast_text(t: *MuharrirToast): *MuharrirText { return t; }
+
+# Frees the message of `t` and leaves it empty.
+fn muharrir_toast_drop(t: *MuharrirToast): i64 { return _muharrir_text_drop(_muharrir_toast_text(t)); }
+
+# The message. It lasts as long as the toast.
+#must_use
+fn muharrir_toast_message(t: *MuharrirToast): Str { return _muharrir_text_str(t); }
+
+# How serious it is: a MUHARRIR_SEVERITY_*.
+#must_use
+fn muharrir_toast_severity(t: *MuharrirToast): i64 { return t.severity; }
+
+# How long it stays, in nanoseconds, unsigned.
+#must_use
+fn muharrir_toast_duration(t: *MuharrirToast): i64 { return t.duration; }
+
+# The nanoseconds from the toast's start to `now`, 0 for a `now` before it.
+#must_use
+fn _muharrir_toast_elapsed(t: *MuharrirToast, now): i64 {
+    if (now <= t.created) { return 0; }
+    return now - t.created;
+}
+
+# 1 when the toast's time is over.
+#must_use
+fn muharrir_toast_is_expired(t: *MuharrirToast): i64 { return muharrir_toast_is_expired_at(t, clock_now_ns()); }
+
+# As muharrir_toast_is_expired, at the time `now` of clock_now_ns.
+#must_use
+fn muharrir_toast_is_expired_at(t: *MuharrirToast, now): i64 { return _muharrir_toast_elapsed(t, now) >= t.duration; }
+
+# How much of its time is over, from 0.0 to 1.0, for a fade: elapsed/duration rounded once to the nearest f64, and 1.0
+# for a toast without a duration. (0.24.0 rounds three times, to f32.)
+#must_use
+fn muharrir_toast_progress(t: *MuharrirToast): f64 { return muharrir_toast_progress_at(t, clock_now_ns()); }
+
+# As muharrir_toast_progress, at the time `now` of clock_now_ns.
+#must_use
+fn muharrir_toast_progress_at(t: *MuharrirToast, now): f64 {
+    var x: f64 = _muharrir_part(_muharrir_toast_elapsed(t, now), t.duration);
+    return x;
+}
+
+# a/b as the nearest f64's bits, a tie to the even one, and 1.0 from a = b on: for 0 ≤ a and 0 ≤ b.
+#must_use
+#pure
+fn _muharrir_part(a, b): i64 {
+    if (a >= b) { return 0x3FF0000000000000; }
+    if (a == 0) { return 0; }
+    # Long division, from the quotient's first 1: 53 bits, one to round by, and whether anything is left.
+    var e = 0;
+    while (a < b - a) {
+        a = a + a;
+        e = e - 1;
+    }
+    var q = 0;
+    var k = 0;
+    while (k < 54) {
+        q = q + q;
+        if (a >= b - a) {
+            a = a - (b - a);
+            q = q + 1;
+        } else {
+            a = a + a;
+        }
+        k = k + 1;
+    }
+    var r = q >> 1;
+    if ((q & 1) == 1 && (a != 0 || (r & 1) == 1)) { r = r + 1; }
+    # r is a 1 at place 52 and what follows it, for a value in [2^(e − 1), 2^e]; the 1 adds itself to the exponent.
+    return ((1021 + e) << 52) + r;
+}
+
+# The nanoseconds left, 0 when its time is over.
+#must_use
+fn muharrir_toast_remaining(t: *MuharrirToast): i64 { return muharrir_toast_remaining_at(t, clock_now_ns()); }
+
+# As muharrir_toast_remaining, at the time `now` of clock_now_ns.
+#must_use
+fn muharrir_toast_remaining_at(t: *MuharrirToast, now): i64 {
+    if (muharrir_toast_is_expired_at(t, now) == 1) { return 0; }
+    return t.duration - _muharrir_toast_elapsed(t, now);
+}
+
+# The toasts being shown, the newest last. Call muharrir_toasts_gc with each frame.
+struct MuharrirToasts { active: MuharrirBuf; }
+
+# The toasts' buffer inside `s`.
+#must_use
+fn _muharrir_toasts_buf(s: *MuharrirToasts): *MuharrirBuf { return s; }
+
+# Makes `s` empty. It allocates nothing.
+fn muharrir_toasts_init(s: *MuharrirToasts): i64 { return muharrir_buf_init(_muharrir_toasts_buf(s)); }
+
+# Frees every toast and leaves `s` empty.
+fn muharrir_toasts_drop(s: *MuharrirToasts): i64 {
+    _muharrir_toasts_free(s);
+    return muharrir_buf_drop(_muharrir_toasts_buf(s));
+}
+
+fn _muharrir_toasts_free(s: *MuharrirToasts): i64 {
+    var i = 0;
+    while (i < s.active.len) {
+        muharrir_toast_drop(muharrir_toasts_at(s, i));
+        i = i + 1;
+    }
+    var b: *MuharrirBuf = _muharrir_toasts_buf(s);
+    b.len = 0;
+    return 0;
+}
+
+# Shows `message`, which is copied, for as long as its severity says. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `s` as
+# it was, if memory is refused.
+#must_use
+fn muharrir_toasts_push(s: *MuharrirToasts, message: Str, severity): i64 {
+    var t: MuharrirToast;
+    var e = muharrir_toast_init(&t, message, severity);
+    if (e != MUHARRIR_ERR_NONE) { return e; }
+    return muharrir_toasts_push_toast(s, &t);
+}
+
+# Shows `t`, a toast made before, which `s` takes over: it is dropped with `s`, or here if memory is refused.
+#must_use
+fn muharrir_toasts_push_toast(s: *MuharrirToasts, t: *MuharrirToast): i64 {
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::notification", "toast pushed", "%severity",
+      str_from(muharrir_severity_name(t.severity)), "%msg", muharrir_toast_message(t), 0, 0);
+    #endif
+    var e = _muharrir_buf_append(_muharrir_toasts_buf(s), t, 1, sizeof(MuharrirToast));
+    if (e != MUHARRIR_ERR_NONE) { muharrir_toast_drop(t); }
+    return e;
+}
+
+# Removes the toasts whose time is over.
+fn muharrir_toasts_gc(s: *MuharrirToasts): i64 {
+    if (s.active.len == 0) { return 0; }
+    return muharrir_toasts_gc_at(s, clock_now_ns());
+}
+
+# As muharrir_toasts_gc, at the time `now` of clock_now_ns.
+fn muharrir_toasts_gc_at(s: *MuharrirToasts, now): i64 {
+    var b: *MuharrirBuf = _muharrir_toasts_buf(s);
+    var n = b.len;
+    var kept = 0;
+    var i = 0;
+    while (i < n) {
+        var t: *MuharrirToast = muharrir_toasts_at(s, i);
+        if (muharrir_toast_is_expired_at(t, now) == 1) {
+            muharrir_toast_drop(t);
+        } else {
+            if (kept < i) { memcpy(muharrir_toasts_at(s, kept), t, sizeof(MuharrirToast)); }
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    b.len = kept;
+    #ifdef MUHARRIR_LOGGING
+    if (kept < n) {
+        _muharrir_event(SK_TRACE, "muharrir::notification", "toasts gc", "#removed", n - kept, "#remaining", kept, 0,
+          0);
+    }
+    #endif
+    return 0;
+}
+
+# Toast `i`, 0 ≤ i < the length. One whose time ended since the last muharrir_toasts_gc is still among them.
+#must_use
+fn muharrir_toasts_at(s: *MuharrirToasts, i): *MuharrirToast { return s.active.ptr + sizeof(MuharrirToast) * i; }
+
+# How many toasts there are, expired ones that are still there included.
+#must_use
+fn muharrir_toasts_len(s: *MuharrirToasts): i64 { return s.active.len; }
+
+# 1 when there are none.
+#must_use
+fn muharrir_toasts_is_empty(s: *MuharrirToasts): i64 { return s.active.len == 0; }
+
+# Removes every toast. The memory stays for the next ones.
+fn muharrir_toasts_clear(s: *MuharrirToasts): i64 {
+    _muharrir_toasts_free(s);
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::notification", "toasts cleared", 0, 0, 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+# ── the log ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A notification of the log: its message, the subsystem it comes from, such as "export", and its number, which grows
+# by one with each. It owns both texts, and its address is the message as a `Str`.
+struct MuharrirNotification { message: MuharrirText; severity; source: MuharrirText; seq; }
+
+# The most entries a log keeps unless it is told otherwise.
+const _MUHARRIR_LOG_ENTRIES = 512;
+
+# A history of notifications for a console panel, of at most `max_entries`: the oldest leave first. A cap is unsigned,
+# so -1 is none, and one of 0 keeps nothing.
+struct MuharrirNotificationLog { entries: MuharrirQueue; max_entries; next_seq; }
+
+# The entries' queue inside `l`.
+#must_use
+fn _muharrir_log_queue(l: *MuharrirNotificationLog): *MuharrirQueue { return l; }
+
+# Makes `l` an empty log that keeps the last 512 notifications.
+fn muharrir_notification_log_init(l: *MuharrirNotificationLog): i64 {
+    return muharrir_notification_log_init_with(l, _MUHARRIR_LOG_ENTRIES);
+}
+
+# As muharrir_notification_log_init, but it keeps the last `max_entries`, an unsigned number.
+fn muharrir_notification_log_init_with(l: *MuharrirNotificationLog, max_entries): i64 {
+    l.max_entries = max_entries;
+    l.next_seq = 0;
+    return _muharrir_queue_init(_muharrir_log_queue(l));
+}
+
+# Frees every entry and leaves `l` empty, its cap and its next number as they were.
+fn muharrir_notification_log_drop(l: *MuharrirNotificationLog): i64 {
+    var i = 0;
+    while (i < muharrir_notification_log_len(l)) {
+        muharrir_notification_drop(muharrir_notification_log_at(l, i));
+        i = i + 1;
+    }
+    var q: *MuharrirQueue = _muharrir_log_queue(l);
+    q.gone = 0;
+    return muharrir_buf_drop(_muharrir_queue_buf(q));
+}
+
+# The source's record inside `n`.
+#must_use
+fn _muharrir_notification_source(n: *MuharrirNotification): *MuharrirText {
+    var p = n;
+    return p + offsetof(MuharrirNotification, source);
+}
+
+# Makes `n` an empty notification, for muharrir_notification_from_json to fill.
+fn muharrir_notification_init(n: *MuharrirNotification): i64 { return memset(n, 0, sizeof(MuharrirNotification)); }
+
+# Frees the texts of `n` and leaves them empty.
+fn muharrir_notification_drop(n: *MuharrirNotification): i64 {
+    _muharrir_text_drop(_muharrir_as_text(n));
+    return _muharrir_text_drop(_muharrir_notification_source(n));
+}
+
+# Makes `n` a notification with copies of the texts. If memory is refused it holds none.
+#must_use
+fn _muharrir_notification_make(n: *MuharrirNotification, message: Str, severity, source: Str, seq): i64 {
+    n.severity = severity;
+    n.seq = seq;
+    var e = _muharrir_text_set(_muharrir_as_text(n), message)
+    | _muharrir_text_set(_muharrir_notification_source(n), source);
+    if (e != MUHARRIR_ERR_NONE) { muharrir_notification_drop(n); }
+    return e;
+}
+
+# Adds a notification to the log, the oldest leaving when it is full. The texts are copied. Returns
+# MUHARRIR_ERR_OUT_OF_MEMORY, with `l` as it was, if memory is refused.
+#must_use
+fn muharrir_notification_log_push(l: *MuharrirNotificationLog, message: Str, severity, source: Str): i64 {
+    if (l.max_entries != 0) {
+        var q: *MuharrirQueue = _muharrir_log_queue(l);
+        var n: MuharrirNotification;
+        var e = _muharrir_notification_make(&n, message, severity, source, l.next_seq);
+        if (e == MUHARRIR_ERR_NONE) {
+            e = _muharrir_buf_append(_muharrir_queue_buf(q), &n, 1, sizeof(MuharrirNotification));
+            if (e != MUHARRIR_ERR_NONE) { muharrir_notification_drop(&n); }
+        }
+        if (e != MUHARRIR_ERR_NONE) { return e; }
+        if (_muharrir_below(l.max_entries, _muharrir_queue_len(q)) == 1) {
+            muharrir_notification_drop(muharrir_notification_log_at(l, 0));
+            _muharrir_queue_shift(q, sizeof(MuharrirNotification));
+        }
+    }
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::notification", "notification logged", "#seq", l.next_seq, "%severity",
+      str_from(muharrir_severity_name(severity)), "%source", source);
+    #endif
+    l.next_seq = l.next_seq + 1;
+    return MUHARRIR_ERR_NONE;
+}
+
+# Entry `i`, 0 ≤ i < the length, the oldest first. It lasts until the next push.
+#must_use
+fn muharrir_notification_log_at(l: *MuharrirNotificationLog, i): *MuharrirNotification {
+    return _muharrir_queue_at(_muharrir_log_queue(l), i, sizeof(MuharrirNotification));
+}
+
+# How many notifications the log holds.
+#must_use
+fn muharrir_notification_log_len(l: *MuharrirNotificationLog): i64 {
+    return _muharrir_queue_len(_muharrir_log_queue(l));
+}
+
+# 1 when it holds none.
+#must_use
+fn muharrir_notification_log_is_empty(l: *MuharrirNotificationLog): i64 {
+    return muharrir_notification_log_len(l) == 0;
+}
+
+# How many it keeps, unsigned.
+#must_use
+fn muharrir_notification_log_max_entries(l: *MuharrirNotificationLog): i64 { return l.max_entries; }
+
+# What it says.
+#must_use
+fn muharrir_notification_message(n: *MuharrirNotification): Str { return _muharrir_text_str(n); }
+
+# How serious it is: a MUHARRIR_SEVERITY_*.
+#must_use
+fn muharrir_notification_severity(n: *MuharrirNotification): i64 { return n.severity; }
+
+# The part of the program it came from.
+#must_use
+fn muharrir_notification_source(n: *MuharrirNotification): Str {
+    return _muharrir_text_str(_muharrir_notification_source(n));
+}
+
+# Its number, which counts every notification of its log from 0.
+#must_use
+fn muharrir_notification_seq(n: *MuharrirNotification): i64 { return n.seq; }
+
+# Fills `out`, a buffer of words, with the addresses of the entries of this severity, the oldest first.
+#must_use
+fn muharrir_notification_log_by_severity(l: *MuharrirNotificationLog, severity, out: *MuharrirBuf): i64 {
+    out.len = 0;
+    var e = MUHARRIR_ERR_NONE;
+    var i = 0;
+    while (i < muharrir_notification_log_len(l) && e == MUHARRIR_ERR_NONE) {
+        var n: *MuharrirNotification = muharrir_notification_log_at(l, i);
+        if (n.severity == severity) { e = _muharrir_buf_push(out, n); }
+        i = i + 1;
+    }
+    return e;
+}
+
+# The same for the entries of this source.
+#must_use
+fn muharrir_notification_log_by_source(l: *MuharrirNotificationLog, source: Str, out: *MuharrirBuf): i64 {
+    out.len = 0;
+    var e = MUHARRIR_ERR_NONE;
+    var i = 0;
+    while (i < muharrir_notification_log_len(l) && e == MUHARRIR_ERR_NONE) {
+        var n: *MuharrirNotification = muharrir_notification_log_at(l, i);
+        if (_muharrir_str_cmp(muharrir_notification_source(n), source) == 0) { e = _muharrir_buf_push(out, n); }
+        i = i + 1;
+    }
+    return e;
+}
+
+# Removes every entry. The numbers go on where they were.
+fn muharrir_notification_log_clear(l: *MuharrirNotificationLog): i64 {
+    muharrir_notification_log_drop(l);
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::notification", "notification log cleared", 0, 0, 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+# Appends `n` as `{"message":…,"severity":"Info","source":…,"seq":…}`. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `out` as
+# it was, if memory is refused.
+#must_use
+fn muharrir_notification_to_json(n: *MuharrirNotification, out: *MuharrirBuf): i64 {
+    var before = out.len;
+    var e = _muharrir_buf_cstr(out, "{\"message\":") | _muharrir_json_put_str(out, muharrir_notification_message(n))
+    | _muharrir_buf_cstr(out, ",\"severity\":\"") | _muharrir_buf_cstr(out, _muharrir_severity_variant(n.severity))
+    | _muharrir_buf_cstr(out, "\",\"source\":") | _muharrir_json_put_str(out, muharrir_notification_source(n))
+    | _muharrir_buf_cstr(out, ",\"seq\":") | _muharrir_buf_u64(out, n.seq) | _muharrir_buf_cstr(out, "}");
+    return _muharrir_json_wrote(out, before, e);
+}
+
+# Reads what muharrir_notification_to_json writes into `n`, which may hold a notification: it is freed once the read has
+# succeeded. `err` may be 0.
+fn muharrir_notification_from_json(n: *MuharrirNotification, text: Str, err: *MuharrirError): i64 {
+    var r: MuharrirJson;
+    var v = _muharrir_json_struct(&r, _muharrir_json_open(&r, text, err), 4);
+    var message: Str = _muharrir_json_str(&r, _muharrir_json_field(&r, v, 0, "message"));
+    var severity = _muharrir_json_variant(&r, _muharrir_json_field(&r, v, 1, "severity"), &_muharrir_severity_variant,
+      3);
+    var source: Str = _muharrir_json_str(&r, _muharrir_json_field(&r, v, 2, "source"));
+    var seq = _muharrir_json_u64(&r, _muharrir_json_field(&r, v, 3, "seq"));
+    var fresh: MuharrirNotification;
+    muharrir_notification_init(&fresh);
+    if (r.code == MUHARRIR_ERR_NONE) {
+        r.code = _muharrir_notification_make(&fresh, message, severity, source, seq);
+        if (r.code != MUHARRIR_ERR_NONE) { muharrir_error_set(err, r.code, _muharrir_empty()); }
+    }
+    var e = _muharrir_json_close(&r);
+    if (e != MUHARRIR_ERR_NONE) { return e; }
+    muharrir_notification_drop(n);
+    memcpy(n, &fresh, sizeof(MuharrirNotification));
+    return e;
+}

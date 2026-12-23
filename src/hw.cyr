@@ -1,0 +1,226 @@
+# hw.cyr — what the hardware allows an editor to draw (0.24.0's `hw`).
+#
+# This is the bundle muharrir-hw, which stands on ai-hwaccel: its registry says what is there, and a profile of it says
+# which quality of rendering to start with.
+
+# The quality of rendering, by the memory of the GPU that will do it. This is a simplified model, kept as it is: it
+# looks at nothing but the memory.
+enum MuharrirQualityTier {
+    MUHARRIR_QUALITY_LOW = 0;                     # no GPU: the CPU draws, with the least effects
+    MUHARRIR_QUALITY_MEDIUM = 1;                  # less than 4 GiB: integrated, or a small card
+    MUHARRIR_QUALITY_HIGH = 2;                    # from 4 GiB
+    MUHARRIR_QUALITY_ULTRA = 3;                   # from 8 GiB
+}
+
+# "Low", "Medium", "High" or "Ultra", as shown and as in JSON.
+#must_use
+#pure
+fn muharrir_quality_name(tier): cstring {
+    if (tier == MUHARRIR_QUALITY_LOW) { return "Low"; }
+    if (tier == MUHARRIR_QUALITY_HIGH) { return "High"; }
+    if (tier == MUHARRIR_QUALITY_ULTRA) { return "Ultra"; }
+    return "Medium";
+}
+
+# What a profile says. `device_name`, which it owns, is the GPU with the most memory, or the best other device when
+# there is no GPU. `gpu_memory_bytes`, unsigned, is the memory of all GPUs. NPUs, TPUs and other accelerators cannot
+# draw a viewport and are no GPU; `accelerator_count` counts them, and the GPUs, but no CPU.
+struct MuharrirHardware { device_name: MuharrirText; quality; has_gpu; gpu_memory_bytes; accelerator_count; }
+
+# The profile of a program that has not looked: medium quality, and a device named "Unknown". Returns
+# MUHARRIR_ERR_OUT_OF_MEMORY, with an empty name, if memory is refused.
+#must_use
+fn muharrir_hw_init(p: *MuharrirHardware): i64 {
+    p.quality = MUHARRIR_QUALITY_MEDIUM;
+    p.has_gpu = 0;
+    p.gpu_memory_bytes = 0;
+    p.accelerator_count = 0;
+    return _muharrir_text_set(_muharrir_as_text(p), "Unknown");
+}
+
+# Frees the name of the device and leaves it empty.
+fn muharrir_hw_drop(p: *MuharrirHardware): i64 { return _muharrir_text_drop(_muharrir_as_text(p)); }
+
+# Looks at the hardware and fills `p`, which holds nothing yet. ai-hwaccel reads the system's files and may start the
+# vendors' tools, so a program calls this once, and keeps the answer.
+#must_use
+fn muharrir_hw_detect(p: *MuharrirHardware): i64 {
+    var e = muharrir_hw_from_registry(p, registry_detect());
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::hw", "hardware detected", "%quality",
+      str_from(muharrir_quality_name(p.quality)),
+      "%device", muharrir_hw_device_name(p), "?gpu", p.has_gpu);
+    #endif
+    return e;
+}
+
+# Fills `p`, which holds nothing yet, from a registry of ai-hwaccel's.
+#must_use
+fn muharrir_hw_from_registry(p: *MuharrirHardware, registry): i64 {
+    var all = reg_profiles(registry);
+    var gpu = 0;                                  # the GPU with the most memory, the last of several
+    var best = 0;                                 # the device that ranks highest, the last of several
+    p.gpu_memory_bytes = 0;
+    p.accelerator_count = 0;
+    var i = 0;
+    while (i < vec_len(all)) {
+        var d = vec_get(all, i);
+        if (profile_available(d) == 1) {
+            var family = profile_family(d);
+            var bytes = profile_memory_bytes(d);
+            if (family != FAMILY_CPU) { p.accelerator_count = p.accelerator_count + 1; }
+            if (family == FAMILY_GPU) {
+                if (gpu == 0) { gpu = d; }
+                if (_muharrir_below(bytes, profile_memory_bytes(gpu)) == 0) { gpu = d; }
+                p.gpu_memory_bytes = p.gpu_memory_bytes + bytes;
+                if (_muharrir_below(p.gpu_memory_bytes, bytes) == 1) { p.gpu_memory_bytes = -1; }           # 2^64 − 1
+            }
+            if (best == 0) { best = d; }
+            if (profile_rank(d) >= profile_rank(best)) { best = d; }
+        }
+        i = i + 1;
+    }
+    p.has_gpu = gpu != 0;
+    # One GPU draws the viewport, so the memory of several does not add up.
+    p.quality = MUHARRIR_QUALITY_LOW;
+    if (gpu != 0) {
+        p.quality = _muharrir_quality_of(profile_memory_bytes(gpu));
+        best = gpu;
+    }
+    var name: MuharrirBuf;
+    muharrir_buf_init(&name);
+    var e = _muharrir_device_name(best, &name);
+    e = e | _muharrir_text_set(_muharrir_as_text(p), muharrir_buf_str(&name));
+    muharrir_buf_drop(&name);
+    return e;
+}
+
+# The tier of a GPU with `bytes` of memory, unsigned.
+#must_use
+#pure
+fn _muharrir_quality_of(bytes): i64 {
+    if (_muharrir_below(bytes, 4 << 30) == 1) { return MUHARRIR_QUALITY_MEDIUM; }
+    if (_muharrir_below(bytes, 8 << 30) == 1) { return MUHARRIR_QUALITY_HIGH; }
+    return MUHARRIR_QUALITY_ULTRA;
+}
+
+# Appends the name of the device `d`, a profile of ai-hwaccel's, or "CPU" for 0: the one it reports, or its type's with
+# its number, as the Rust ai-hwaccel shows it.
+#must_use
+fn _muharrir_device_name(d, out: *MuharrirBuf): i64 {
+    if (d == 0) { return _muharrir_buf_cstr(out, "CPU"); }
+    if (profile_device_name(d) != 0) { return _muharrir_buf_cstr(out, profile_device_name(d)); }
+    var type = profile_accel_type(d);
+    var count = 0;
+    var unit = "";
+    var e = 0;
+    if (type == ACCEL_TPU) {
+        e = _muharrir_buf_cstr(out, "TPU ") | _muharrir_buf_cstr(out, tpu_version_name(profile_tpu_version(d)));
+        count = profile_tpu_chips(d);
+        unit = " chips";
+    } elif (type == ACCEL_GAUDI) {
+        e = _muharrir_buf_cstr(out, "Intel ") | _muharrir_buf_cstr(out, gaudi_gen_name(profile_gaudi_gen(d)));
+    } elif (type == ACCEL_NEURON) {
+        e = _muharrir_buf_cstr(out, "AWS ") | _muharrir_buf_cstr(out, neuron_chip_name(profile_neuron_chip(d)));
+        count = profile_neuron_cores(d);
+        unit = " cores";
+    } else {
+        e = _muharrir_buf_cstr(out, accel_name(type));
+    }
+    if (type == ACCEL_CPU || type == ACCEL_METAL || type == ACCEL_INTEL_NPU || type == ACCEL_APPLE_NPU) { return e; }
+    e = e | _muharrir_buf_cstr(out, " (device ") | _muharrir_buf_int(out, profile_device_id(d));
+    if (load8(unit) != 0) {
+        e = e | _muharrir_buf_cstr(out, ", ") | _muharrir_buf_int(out, count) | _muharrir_buf_cstr(out, unit);
+    }
+    return e | _muharrir_buf_cstr(out, ")");
+}
+
+# The quality of rendering to start with: a MUHARRIR_QUALITY_*.
+#must_use
+fn muharrir_hw_quality(p: *MuharrirHardware): i64 { return p.quality; }
+
+# 1 when there is a GPU.
+#must_use
+fn muharrir_hw_has_gpu(p: *MuharrirHardware): i64 { return p.has_gpu; }
+
+# The memory of all GPUs together, in bytes, unsigned.
+#must_use
+fn muharrir_hw_gpu_memory_bytes(p: *MuharrirHardware): i64 { return p.gpu_memory_bytes; }
+
+# How many devices there are besides the CPU.
+#must_use
+fn muharrir_hw_accelerator_count(p: *MuharrirHardware): i64 { return p.accelerator_count; }
+
+# The name of the device that will draw.
+#must_use
+fn muharrir_hw_device_name(p: *MuharrirHardware): Str { return _muharrir_text_str(p); }
+
+# Appends the memory of the GPUs as a panel shows it: "N/A" for none, "12.5 GiB" from one GiB on, and "512 MiB" below.
+# The number is the exact one rounded once, a tie to the even digit.
+#must_use
+fn muharrir_hw_gpu_memory_display(p: *MuharrirHardware, out: *MuharrirBuf): i64 {
+    var bytes = p.gpu_memory_bytes;
+    if (bytes == 0) { return _muharrir_buf_cstr(out, "N/A"); }
+    if (_muharrir_below(bytes, 1 << 30) == 1) {
+        return _muharrir_buf_int(out, _muharrir_over(bytes, 20)) | _muharrir_buf_cstr(out, " MiB");
+    }
+    var whole = bytes >> 30;
+    var tenths = _muharrir_over((bytes & 0x3FFFFFFF) * 10, 30);
+    if (tenths == 10) {
+        whole = whole + 1;
+        tenths = 0;
+    }
+    return _muharrir_buf_int(out, whole) | _muharrir_buf_cstr(out, ".") | _muharrir_buf_int(out, tenths)
+    | _muharrir_buf_cstr(out, " GiB");
+}
+
+# n/2^k rounded to the nearest integer, a tie to the even one, for 0 ≤ n < 2^62.
+#must_use
+#pure
+fn _muharrir_over(n, k): i64 {
+    var q = n >> k;
+    var rest = n & ((1 << k) - 1);
+    var half = 1 << (k - 1);
+    if (rest > half || (rest == half && (q & 1) == 1)) { q = q + 1; }
+    return q;
+}
+
+# Appends `{"quality":"High","has_gpu":true,"gpu_memory_bytes":…,"device_name":…,"accelerator_count":…}`. Returns
+# MUHARRIR_ERR_OUT_OF_MEMORY, with `out` as it was, if memory is refused.
+#must_use
+fn muharrir_hw_to_json(p: *MuharrirHardware, out: *MuharrirBuf): i64 {
+    var before = out.len;
+    var e = _muharrir_buf_cstr(out, "{\"quality\":\"") | _muharrir_buf_cstr(out, muharrir_quality_name(p.quality))
+    | _muharrir_buf_cstr(out, "\",\"has_gpu\":") | _muharrir_json_put_bool(out, p.has_gpu)
+    | _muharrir_buf_cstr(out, ",\"gpu_memory_bytes\":") | _muharrir_buf_u64(out, p.gpu_memory_bytes)
+    | _muharrir_buf_cstr(out, ",\"device_name\":") | _muharrir_json_put_str(out, muharrir_hw_device_name(p))
+    | _muharrir_buf_cstr(out, ",\"accelerator_count\":") | _muharrir_buf_u64(out, p.accelerator_count)
+    | _muharrir_buf_cstr(out, "}");
+    return _muharrir_json_wrote(out, before, e);
+}
+
+# Reads what muharrir_hw_to_json writes into `p`, which may hold a profile: it is freed once the read has succeeded.
+# `err` may be 0.
+fn muharrir_hw_from_json(p: *MuharrirHardware, text: Str, err: *MuharrirError): i64 {
+    var r: MuharrirJson;
+    var v = _muharrir_json_struct(&r, _muharrir_json_open(&r, text, err), 5);
+    var fresh: MuharrirHardware;
+    memset(&fresh, 0, sizeof(MuharrirHardware));
+    fresh.quality = _muharrir_json_variant(&r, _muharrir_json_field(&r, v, 0, "quality"), &muharrir_quality_name, 4);
+    fresh.has_gpu = _muharrir_json_bool(&r, _muharrir_json_field(&r, v, 1, "has_gpu"));
+    fresh.gpu_memory_bytes = _muharrir_json_u64(&r, _muharrir_json_field(&r, v, 2, "gpu_memory_bytes"));
+    var name: Str = _muharrir_json_str(&r, _muharrir_json_field(&r, v, 3, "device_name"));
+    fresh.accelerator_count = _muharrir_json_u64(&r, _muharrir_json_field(&r, v, 4, "accelerator_count"));
+    var e = _muharrir_text_set(_muharrir_as_text(&fresh), name);
+    if (e != MUHARRIR_ERR_NONE && r.code == MUHARRIR_ERR_NONE) {
+        r.code = muharrir_error_set(err, e, _muharrir_empty());
+    }
+    e = _muharrir_json_close(&r);
+    if (e != MUHARRIR_ERR_NONE) {
+        muharrir_hw_drop(&fresh);
+        return e;
+    }
+    muharrir_hw_drop(p);
+    memcpy(p, &fresh, sizeof(MuharrirHardware));
+    return e;
+}

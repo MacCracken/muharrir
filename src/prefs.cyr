@@ -1,0 +1,471 @@
+# prefs.cyr — a program's preferences in a JSON file: reading, atomic replacement, and where the file belongs
+# (0.24.0's `prefs`).
+#
+# The preferences are the program's own record, and two functions of the program's stand for serde's traits:
+#   to_json(prefs, out)          appends the record to `out`, a MuharrirBuf, as JSON, and returns 0 or a code
+#   from_json(prefs, text, err)  reads the record from `text`, a Str, and returns 0 or a code, with `prefs` changed only
+#                                when it succeeds
+# as muharrir_recent_to_json and muharrir_recent_from_json are written.
+#
+# Paths are bytes with `/` between their parts on every target; Windows takes that too.
+
+# The most bytes a preferences file may have, against a file that is damaged or made to exhaust memory.
+const MUHARRIR_MAX_PREFS_SIZE = 1048576;
+
+# ── errors ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# What the system calls its error `number`, or 0 for one that is rare here.
+#must_use
+#pure
+fn _muharrir_errno_text(number): cstring {
+    match number {
+        1 => { return "Operation not permitted"; }
+        2 => { return "No such file or directory"; }
+        5 => { return "Input/output error"; }
+        6 => { return "No such device or address"; }
+        9 => { return "Bad file descriptor"; }
+        12 => { return "Cannot allocate memory"; }
+        13 => { return "Permission denied"; }
+        16 => { return "Device or resource busy"; }
+        17 => { return "File exists"; }
+        18 => { return "Invalid cross-device link"; }
+        20 => { return "Not a directory"; }
+        21 => { return "Is a directory"; }
+        22 => { return "Invalid argument"; }
+        23 => { return "Too many open files in system"; }
+        24 => { return "Too many open files"; }
+        26 => { return "Text file busy"; }
+        27 => { return "File too large"; }
+        28 => { return "No space left on device"; }
+        30 => { return "Read-only file system"; }
+        36 => { return "File name too long"; }
+        40 => { return "Too many levels of symbolic links"; }
+        122 => { return "Disk quota exceeded"; }
+        _ => { }
+    }
+    return 0;
+}
+
+# Makes `err` the MUHARRIR_ERR_IO of the system's answer `r`, below 0, with Rust's text for it. Returns that code.
+fn _muharrir_io_fail(err: *MuharrirError, r): i64 {
+    if (err == 0) { return MUHARRIR_ERR_IO; }
+    var number = 0 - r;
+    var text = _muharrir_errno_text(number);
+    var open = " (os error ";
+    if (text == 0) {
+        text = "";
+        open = "os error ";
+    }
+    _muharrir_error_text(err, MUHARRIR_ERR_IO, text, open, 0);
+    err.number = number;
+    var m: *MuharrirBuf = _muharrir_error_msg(err);
+    var e = _muharrir_buf_int(m, number);
+    if (load8(open) == 32) { e = e | _muharrir_buf_cstr(m, ")"); }
+    if (e != MUHARRIR_ERR_NONE) { m.len = 0; }
+    return MUHARRIR_ERR_IO;
+}
+
+# The same for a refusal of muharrir's own, which has no number.
+fn _muharrir_io_refuse(err: *MuharrirError, why: cstring): i64 {
+    return _muharrir_error_text(err, MUHARRIR_ERR_IO, why, 0, 0);
+}
+
+# ── reading ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `t` a copy of `path` ended by a NUL. A path with a NUL in it is refused.
+fn _muharrir_path_set(t: *MuharrirText, path: Str, err: *MuharrirError): i64 {
+    t.data = 0;
+    t.len = 0;
+    if (str_len(path) > 0 && memchr(str_data(path), 0, str_len(path)) >= 0) {
+        return _muharrir_io_refuse(err, "file name contained an unexpected NUL byte");
+    }
+    var e = _muharrir_text_set(t, path);
+    if (e != MUHARRIR_ERR_NONE) { return muharrir_error_set(err, e, _muharrir_empty()); }
+    return e;
+}
+
+# Appends the file at `path` to `out`, but not more than one byte past the largest size. Returns 0, the system's answer
+# below 0, or MUHARRIR_ERR_OUT_OF_MEMORY.
+fn _muharrir_read_file(path: cstring, out: *MuharrirBuf): i64 {
+    var fd = file_open(path, O_RDONLY, 0);
+    if (fd < 0) { return fd; }
+    # The read itself is bounded: the size a file system reports is 0 for a device or a pipe, and can change.
+    var r = 1;
+    while (r > 0 && out.len <= MUHARRIR_MAX_PREFS_SIZE) {
+        var want = MUHARRIR_MAX_PREFS_SIZE + 1 - out.len;
+        if (want > 16384) { want = 16384; }
+        if (_muharrir_buf_reserve(out, out.len + want, 1) != MUHARRIR_ERR_NONE) {
+            file_close(fd);
+            return MUHARRIR_ERR_OUT_OF_MEMORY;
+        }
+        r = file_read(fd, out.ptr + out.len, want);
+        if (r == -4) {                            # EINTR: asked again
+            r = 1;
+        } elif (r > 0) {
+            out.len = out.len + r;
+        }
+    }
+    file_close(fd);
+    if (r < 0) { return r; }
+    return 0;
+}
+
+fn _muharrir_prefs_too_large(err: *MuharrirError): i64 {
+    return _muharrir_io_refuse(err, "preferences too large (max 1048576 bytes)");
+}
+
+# Reads the preferences at `path` into `prefs` with the program's `from_json`. Returns 0; MUHARRIR_ERR_IO when the file
+# cannot be read or has more than MUHARRIR_MAX_PREFS_SIZE bytes, with the system's error in err.number;
+# MUHARRIR_ERR_OUT_OF_MEMORY; or what `from_json` returned, which is MUHARRIR_ERR_JSON for a text that is not theirs.
+# `err` may be 0.
+fn muharrir_prefs_load(path: Str, prefs, from_json, err: *MuharrirError): i64 {
+    var file: MuharrirText;
+    var e = _muharrir_path_set(&file, path, err);
+    if (e != MUHARRIR_ERR_NONE) { return e; }
+    var data: MuharrirBuf;
+    muharrir_buf_init(&data);
+    var r = _muharrir_read_file(_muharrir_text_cstr(&file), &data);
+    if (r < 0) {
+        e = _muharrir_io_fail(err, r);
+    } elif (r > 0) {
+        e = muharrir_error_set(err, r, _muharrir_empty());
+    } elif (data.len > MUHARRIR_MAX_PREFS_SIZE) {
+        e = _muharrir_prefs_too_large(err);
+    } else {
+        e = fncall3(from_json, prefs, muharrir_buf_str(&data), err);
+    }
+    muharrir_buf_drop(&data);
+    _muharrir_text_drop(&file);
+    #ifdef MUHARRIR_LOGGING
+    if (e == MUHARRIR_ERR_NONE) {
+        _muharrir_event(SK_DEBUG, "muharrir::prefs", "preferences loaded", "%path", path, 0, 0, 0, 0);
+    }
+    #endif
+    return e;
+}
+
+# Reads as muharrir_prefs_load does, and when that fails calls `set_default(prefs)`, which makes `prefs` what a program
+# starts with and frees what it held. Returns why the defaults were taken, 0 when they were not: MUHARRIR_ERR_IO with 2
+# in err.number is a file that is not there, and anything else is a warning, since saving the defaults would replace
+# preferences that could not be read. `err` may be 0.
+fn muharrir_prefs_load_or_default(path: Str, prefs, from_json, set_default, err: *MuharrirError): i64 {
+    var own: MuharrirError;
+    muharrir_error_init(&own);
+    if (err == 0) { err = &own; }
+    var e = muharrir_prefs_load(path, prefs, from_json, err);
+    if (e != MUHARRIR_ERR_NONE) {
+        fncall1(set_default, prefs);
+        #ifdef MUHARRIR_LOGGING
+        if (e == MUHARRIR_ERR_IO && err.number == 2) {
+            _muharrir_event(SK_DEBUG, "muharrir::prefs", "no preferences file, using defaults", "%path", path, 0, 0, 0,
+              0);
+        } else {
+            var why: MuharrirBuf;
+            muharrir_buf_init(&why);
+            var shown = muharrir_error_display(err, &why);
+            _muharrir_event(SK_WARN, "muharrir::prefs", "preferences unreadable, using defaults", "%path", path,
+              "%error", muharrir_buf_str(&why), 0, 0);
+            muharrir_buf_drop(&why);
+        }
+        #endif
+    }
+    muharrir_error_drop(&own);
+    return e;
+}
+
+# ── writing ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the JSON in `text` as serde_json's pretty printer writes it: two blanks a level, a line for each member, and
+# `{}` and `[]` for what is empty.
+#must_use
+fn _muharrir_json_pretty(out: *MuharrirBuf, text: Str): i64 {
+    var p = str_data(text);
+    var n = str_len(text);
+    var e = MUHARRIR_ERR_NONE;
+    var level = 0;
+    var i = 0;
+    while (i < n && e == MUHARRIR_ERR_NONE) {
+        var ch = load8(p + i);
+        var from = i;
+        i = i + 1;
+        if (ch == 34) {                           # a string, to its closing quote
+            while (i < n && load8(p + i) != 34) {
+                if (load8(p + i) == 92) { i = i + 1; }
+                i = i + 1;
+            }
+            i = i + 1;
+            if (i > n) { i = n; }
+            e = _muharrir_buf_append(out, p + from, i - from, 1);
+        } elif (ch == 123 || ch == 91) {
+            while (i < n && _muharrir_json_blank(load8(p + i)) == 1) { i = i + 1; }
+            e = _muharrir_buf_append(out, p + from, 1, 1);
+            if (i < n && (load8(p + i) == 125 || load8(p + i) == 93)) {
+                e = e | _muharrir_buf_append(out, p + i, 1, 1);
+                i = i + 1;
+            } else {
+                level = level + 1;
+                e = e | _muharrir_json_line(out, level);
+            }
+        } elif (ch == 125 || ch == 93) {
+            level = level - 1;
+            e = _muharrir_json_line(out, level) | _muharrir_buf_append(out, p + from, 1, 1);
+        } elif (ch == 44) {
+            e = _muharrir_buf_cstr(out, ",") | _muharrir_json_line(out, level);
+        } elif (ch == 58) {
+            e = _muharrir_buf_cstr(out, ": ");
+        } elif (_muharrir_json_blank(ch) == 0) {
+            e = _muharrir_buf_append(out, p + from, 1, 1);
+        }
+    }
+    return e;
+}
+
+#must_use
+#pure
+fn _muharrir_json_blank(ch): i64 { return ch == 32 || ch == 10 || ch == 13 || ch == 9; }
+
+# Starts a line at `level`.
+#must_use
+fn _muharrir_json_line(out: *MuharrirBuf, level): i64 {
+    var e = _muharrir_buf_cstr(out, "\n");
+    while (level > 0 && e == MUHARRIR_ERR_NONE) {
+        e = _muharrir_buf_cstr(out, "  ");
+        level = level - 1;
+    }
+    return e;
+}
+
+# Writes `prefs`, as the program's `to_json` gives it, to the file at `path`, pretty-printed. Directories that are
+# missing are made. The file is replaced in one step: if saving fails or is interrupted, the old one is still there, and
+# no program ever sees half of a new one. Only its owner can read it (0600, where the system has modes). A symbolic link
+# is followed and stays. Returns 0; MUHARRIR_ERR_IO, also for more than MUHARRIR_MAX_PREFS_SIZE bytes, which
+# muharrir_prefs_load would refuse; MUHARRIR_ERR_OUT_OF_MEMORY; or what `to_json` returned. `err` may be 0.
+fn muharrir_prefs_save(path: Str, prefs, to_json, err: *MuharrirError): i64 {
+    var plain: MuharrirBuf;
+    var data: MuharrirBuf;
+    var file: MuharrirText;
+    muharrir_buf_init(&plain);
+    muharrir_buf_init(&data);
+    var e = _muharrir_path_set(&file, path, err);
+    if (e == MUHARRIR_ERR_NONE) {
+        e = fncall2(to_json, prefs, &plain);
+        if (e == MUHARRIR_ERR_NONE) { e = _muharrir_json_pretty(&data, muharrir_buf_str(&plain)); }
+        if (e != MUHARRIR_ERR_NONE) { muharrir_error_set(err, e, _muharrir_empty()); }
+    }
+    if (e == MUHARRIR_ERR_NONE && data.len > MUHARRIR_MAX_PREFS_SIZE) { e = _muharrir_prefs_too_large(err); }
+    if (e == MUHARRIR_ERR_NONE) { e = _muharrir_prefs_write(&file, &data, err); }
+    muharrir_buf_drop(&plain);
+    muharrir_buf_drop(&data);
+    _muharrir_text_drop(&file);
+    #ifdef MUHARRIR_LOGGING
+    if (e == MUHARRIR_ERR_NONE) {
+        _muharrir_event(SK_DEBUG, "muharrir::prefs", "preferences saved", "%path", path, 0, 0, 0, 0);
+    }
+    #endif
+    return e;
+}
+
+# Puts `data` where `file` leads: into a temporary file beside it, then under its name.
+fn _muharrir_prefs_write(file: *MuharrirText, data: *MuharrirBuf, err: *MuharrirError): i64 {
+    var tmp: MuharrirBuf;
+    muharrir_buf_init(&tmp);
+    var e = _muharrir_follow_links(file, &tmp);
+    var r = 0;
+    if (e == MUHARRIR_ERR_NONE) { r = _muharrir_make_dirs(file.data, _muharrir_parent_len(file.data, file.len)); }
+    if (e == MUHARRIR_ERR_NONE && r == 0) {
+        # A rename over a device or a directory would replace it, or fail on it.
+        if (_muharrir_is_other(_muharrir_text_cstr(file)) == 1) {
+            e = _muharrir_io_refuse(err, "preferences path is not a regular file");
+        } elif (_muharrir_name_len(file.data, file.len) == 0) {
+            e = _muharrir_io_refuse(err, "preferences path has no file name");
+        } else {
+            var fd = _muharrir_temp_beside(file, &tmp);
+            if (fd == -12) {
+                e = MUHARRIR_ERR_OUT_OF_MEMORY;
+            } elif (fd < 0) {
+                r = fd;
+            } else {
+                r = _muharrir_prefs_commit(fd, tmp.ptr, file.data, data);
+            }
+        }
+    }
+    muharrir_buf_drop(&tmp);
+    if (r < 0) { return _muharrir_io_fail(err, r); }
+    if (e == MUHARRIR_ERR_OUT_OF_MEMORY) { muharrir_error_set(err, e, _muharrir_empty()); }
+    return e;
+}
+
+# Writes `data` to `fd`, open on the file `tmp`, and renames that to `path`. Returns 0, or the system's answer below 0
+# with `tmp` removed. The bytes must be on the disk before the name is, or a power cut could leave an empty file.
+fn _muharrir_prefs_commit(fd, tmp: cstring, path: cstring, data: *MuharrirBuf): i64 {
+    var r = _io_write_full(fd, data.ptr, data.len);
+    if (r >= 0) { r = _io_flush(fd); }
+    var closed = file_close(fd);
+    if (r >= 0) { r = closed; }
+    if (r >= 0) { r = file_rename(tmp, path); }
+    if (r >= 0) { return 0; }
+    xunlink(tmp);
+    return r;
+}
+
+# How long the part of the `n` bytes at p before the last component is, without the slashes between them; 0 when there
+# is none, and 1 for the root.
+#must_use
+fn _muharrir_parent_len(p, n): i64 {
+    var i = _muharrir_name_start(p, _muharrir_name_end(p, n));
+    while (i > 1 && load8(p + i - 1) == 47) { i = i - 1; }
+    return i;
+}
+
+# Where the last component ends: before the slashes and the "." components that follow it.
+#must_use
+fn _muharrir_name_end(p, n): i64 {
+    loop {
+        while (n > 0 && load8(p + n - 1) == 47) { n = n - 1; }
+        if (n < 2 || load8(p + n - 1) != 46 || load8(p + n - 2) != 47) { return n; }
+        n = n - 1;
+    }
+    return n;
+}
+
+# Where the component that ends at `end` starts.
+#must_use
+fn _muharrir_name_start(p, end): i64 {
+    while (end > 0 && load8(p + end - 1) != 47) { end = end - 1; }
+    return end;
+}
+
+# How long the last component is, 0 when that is no name: nothing, "." or "..".
+#must_use
+fn _muharrir_name_len(p, n): i64 {
+    var end = _muharrir_name_end(p, n);
+    var from = _muharrir_name_start(p, end);
+    var len = end - from;
+    if (len == 1 && load8(p + from) == 46) { return 0; }
+    if (len == 2 && load8(p + from) == 46 && load8(p + from + 1) == 46) { return 0; }
+    return len;
+}
+
+# Tells temporary files of one process apart, with its number in their names. Two that race for a name are told apart
+# by the exclusive open.
+var _muharrir_prefs_next = 0;
+
+# Creates `.<name>.<process>-<count>.tmp` beside `file`, for its owner alone, and puts its path in `tmp`, NUL-ended.
+# Returns the open file, or the system's answer below 0.
+fn _muharrir_temp_beside(file: *MuharrirText, tmp: *MuharrirBuf): i64 {
+    var end = _muharrir_name_end(file.data, file.len);
+    var from = _muharrir_name_start(file.data, end);
+    loop {
+        var unique = _muharrir_prefs_next;
+        _muharrir_prefs_next = unique + 1;
+        tmp.len = 0;
+        var e = _muharrir_buf_append(tmp, file.data, from, 1) | _muharrir_buf_cstr(tmp, ".")
+        | _muharrir_buf_append(tmp, file.data + from, end - from, 1) | _muharrir_buf_cstr(tmp, ".")
+        | _muharrir_buf_int(tmp, _io_pid()) | _muharrir_buf_cstr(tmp, "-") | _muharrir_buf_int(tmp, unique)
+        | _muharrir_buf_append(tmp, ".tmp\0", 5, 1);
+        if (e != MUHARRIR_ERR_NONE) { return -12; }
+        var fd = file_create_exclusive(tmp.ptr, 0x180);                   # 0600
+        if (fd != -17) { return fd; }             # EEXIST: left by a process that crashed and had the same number
+    }
+    return -17;
+}
+
+# 1 when there is something at `path` that is not a regular file.
+#must_use
+fn _muharrir_is_other(path: cstring): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return _xdir_exists(path);
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var st[256];
+    if (xstat(path, &st) != 0) { return 0; }
+    return (load32(&st + STAT_MODE) & 0xF000) != 0x8000;                  # S_IFMT, S_IFREG
+    #endif
+}
+
+# Makes the directory of the `n` bytes at `p`, and those above it that are missing. The byte after it is a slash or a
+# NUL, and is put back. Returns 0 or the system's answer below 0.
+fn _muharrir_make_dirs(p, n): i64 {
+    if (n == 0) { return 0; }
+    var kept = load8(p + n);
+    store8(p + n, 0);
+    var r = xmkdir(p, 0x1FF);                     # 0777 less the umask
+    if (r == -2) {                                # ENOENT: the one above it first
+        r = _muharrir_make_dirs(p, _muharrir_parent_len(p, n));
+        if (r == 0) { r = xmkdir(p, 0x1FF); }
+    }
+    if (r != 0 && _xdir_exists(p) == 1) { r = 0; }
+    store8(p + n, kept);
+    return r;
+}
+
+# Makes `file` the path of what it leads to through symbolic links; one that leads to nothing stays as it is, and is
+# replaced itself, as in 0.24.0. `spare` is a buffer to work in.
+fn _muharrir_follow_links(file: *MuharrirText, spare: *MuharrirBuf): i64 {
+    #ifndef CYRIUS_TARGET_WIN
+    var st[256];
+    if (xstat(_muharrir_text_cstr(file), &st) != 0) { return MUHARRIR_ERR_NONE; }
+    var link[4096];
+    var hops = 0;
+    while (hops < 40) {                           # the system follows no more, so it would have refused above
+        var n = xreadlink(file.data, &link, 4096);
+        if (n <= 0 || n >= 4096) { return MUHARRIR_ERR_NONE; }
+        spare.len = 0;
+        var e = MUHARRIR_ERR_NONE;
+        if (load8(&link) != 47) {
+            e = _muharrir_buf_append(spare, file.data, _muharrir_name_start(file.data, file.len), 1);
+        }
+        e = e | _muharrir_buf_append(spare, &link, n, 1);
+        if (e != MUHARRIR_ERR_NONE) { return e; }
+        var next: MuharrirText;
+        e = _muharrir_text_set(&next, muharrir_buf_str(spare));
+        if (e != MUHARRIR_ERR_NONE) { return e; }
+        _muharrir_text_drop(file);
+        file.data = next.data;
+        file.len = next.len;
+        hops = hops + 1;
+    }
+    #endif
+    return MUHARRIR_ERR_NONE;
+}
+
+# ── where preferences belong ────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the directory for the preferences of the program `app_name`: `$XDG_CONFIG_HOME/<app_name>`, or
+# `$HOME/.config/<app_name>` when that variable is not set, empty or relative, which the XDG specification says to
+# ignore, or `./<app_name>` without a home. Each call takes room for the two variables from the bump heap.
+#must_use
+fn muharrir_config_dir(app_name: Str, out: *MuharrirBuf): i64 {
+    var before = out.len;
+    var e = _muharrir_config_base(getenv("XDG_CONFIG_HOME"), getenv("HOME"), out);
+    if (_muharrir_is_absolute(str_data(app_name), str_len(app_name)) == 1) {
+        out.len = before;                         # as Rust joins a path that starts at the root
+    } elif (e == MUHARRIR_ERR_NONE && load8(out.ptr + out.len - 1) != 47) {
+        e = _muharrir_buf_cstr(out, "/");
+    }
+    return _muharrir_json_wrote(out, before, e | muharrir_buf_put(out, app_name));
+}
+
+# Appends the directory that holds programs' directories, from the two variables, each 0 when it is not set.
+#must_use
+fn _muharrir_config_base(xdg, home, out: *MuharrirBuf): i64 {
+    if (xdg != 0) {
+        if (_muharrir_is_absolute(xdg, strlen(xdg)) == 1) { return _muharrir_buf_cstr(out, xdg); }
+    }
+    if (home == 0) { return _muharrir_buf_cstr(out, "."); }
+    if (load8(home) == 0) { return _muharrir_buf_cstr(out, "."); }
+    var e = _muharrir_buf_cstr(out, home);
+    if (load8(home + strlen(home) - 1) != 47) { e = e | _muharrir_buf_cstr(out, "/"); }
+    return e | _muharrir_buf_cstr(out, ".config");
+}
+
+# 1 when the `n` bytes at p are a path from the root; on Windows also one from a drive's root or a share.
+#must_use
+fn _muharrir_is_absolute(p, n): i64 {
+    if (n == 0) { return 0; }
+    #ifdef CYRIUS_TARGET_WIN
+    if (n >= 3 && load8(p + 1) == 58 && (load8(p + 2) == 47 || load8(p + 2) == 92)) { return 1; }
+    if (n >= 2 && load8(p) == 92 && load8(p + 1) == 92) { return 1; }
+    #endif
+    return load8(p) == 47;
+}

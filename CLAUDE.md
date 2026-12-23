@@ -4,47 +4,51 @@
 
 **Muharrir** (Arabic: محرر — editor/author) — Shared editor primitives for AGNOS creative applications
 
-- **Type**: Flat library crate (feature-gated modules)
-- **License**: GPL-3.0
-- **MSRV**: 1.100
-- **Version**: SemVer 0.D.M pre-1.0
+- **Type**: Cyrius library, in four bundles
+- **License**: GPL-3.0-only
+- **Toolchain**: Cyrius, at the version pinned in `cyrius.cyml` (6.7.24)
+- **Version**: SemVer 0.D.M pre-1.0, in `VERSION`
+
+Ported from the Rust crate 0.24.0, which is frozen in `rust-old/`: it says which features there are, never what a number is.
 
 ## Consumers
 
 salai (game editor), rasa (image editor), tazama (video editor), shruti (audio DAW)
 
+## Accuracy
+
+The goal of this library is accuracy.
+
+- Every function that gives an f64 gives the exact result rounded once: at most half a unit in the last place. **Never raise
+  this limit.**
+- Truth comes from exact mathematics and cited sources, never from what an implementation puts out, this one included.
+- Results are the same bits on every target. Slower is acceptable.
+- Expressions are abaco's. What misses the limit there is listed in `tests/golden/expr-open.txt` and filed with abaco. A value from
+  that list is never an expected one.
+- What differs from 0.24.0 has a row in `docs/adr/0003-divergences.md`, with both values.
+- Models documented as simplified stay as they are; better ones are listed in the roadmap.
+
 ## Architecture
 
 ```
 muharrir/
-├── src/
-│   ├── lib.rs          # Public API, feature-gated re-exports
-│   ├── error.rs        # Error types (thiserror)
-│   ├── hierarchy.rs    # Generic parent-child tree builder [hierarchy]
-│   ├── inspector.rs    # Property sheet for editor panels [inspector]
-│   ├── history.rs      # Undo/redo via libro audit chain [history]
-│   ├── expr.rs         # Math expression evaluation via abaco [expr]
-│   ├── hw.rs           # Hardware detection via ai-hwaccel [hw]
-│   ├── command.rs      # Reversible commands, undo/redo stacks [command]
-│   ├── notification.rs # Toasts and notification log [notification]
-│   ├── selection.rs    # Selection tracking, panel visibility [selection]
-│   ├── dirty.rs        # Unsaved-changes tracking [dirty]
-│   ├── recent.rs       # Recent files list [recent]
-│   └── prefs.rs        # JSON preferences storage [prefs]
-├── tests/integration.rs
-├── benches/benchmarks.rs
-└── examples/{basic,command_usage}.rs
+├── cyrius.cyml, cyrius.lock   # manifest and lock; lib/ holds what they resolve (never edit it)
+├── src/                       # a module per file, listed in docs/architecture/overview.md
+├── dist/                      # the bundles that programs use, written by `cyrius distlib --all`
+├── tests/                     # *.tcyr suites, *.bcyr benchmarks, *.fcyr fuzzers, core.cyr helpers, golden/ tables
+├── scripts/                   # gates.sh, bench-history.sh, version-bump.sh, oracle/ (the reference, in Python)
+├── docs/                      # adr/, architecture/, guides/, examples/, development/
+└── rust-old/                  # the crate at 0.24.0, frozen
 ```
 
-Feature flags: `hierarchy`, `inspector`, `history`, `expr`, `hw`, `command`, `notification`, `selection`, `dirty`, `recent`, `prefs`, `full`.
-Default: all of them.
+`expr` (on abaco), `history` (on libro) and `hw` (on ai-hwaccel) are bundles of their own. Everything else needs the standard library only.
 
 ## Development Process
 
-### P(-1): Scaffold Hardening (before any new features)
+### P(-1): Hardening (before any new features)
 
 1. Test + benchmark sweep of existing code
-2. Cleanliness check: `cargo fmt --check`, `cargo clippy --all-features --all-targets -- -D warnings`, `cargo audit`, `cargo deny check`
+2. Cleanliness check: `bash scripts/gates.sh hygiene build`
 3. Get baseline benchmarks (`./scripts/bench-history.sh`)
 4. Initial refactor + audit (performance, memory, security, edge cases)
 5. Cleanliness check — must be clean after audit
@@ -55,36 +59,38 @@ Default: all of them.
 ### Development Loop (continuous)
 
 1. Work phase — new features, roadmap items, bug fixes
-2. Cleanliness check: `cargo fmt --check`, `cargo clippy --all-features --all-targets -- -D warnings`, `cargo audit`, `cargo deny check`
-3. Test + benchmark additions for new code
-4. Run benchmarks (`./scripts/bench-history.sh`)
-5. Audit phase — review performance, memory, security, throughput, correctness
-6. Cleanliness check — must be clean after audit
-7. Deeper tests/benchmarks from audit observations
-8. Run benchmarks again — prove the wins
-9. If audit heavy -> return to step 5
-10. Documentation — update CHANGELOG, roadmap, docs
-11. Return to step 1
+2. `cyrius distlib --all` after any change in `src/`; it exits 1 for the three bridges, and `cyrius distlib --check` must pass
+3. Cleanliness check: `bash scripts/gates.sh hygiene build`
+4. Test + benchmark additions for new code
+5. Run benchmarks (`./scripts/bench-history.sh`)
+6. Audit phase — review performance, memory, security, throughput, correctness
+7. The whole gate: `bash scripts/gates.sh`. Its parts can run side by side, but for `alone`
+8. Deeper tests/benchmarks from audit observations
+9. Run benchmarks again — prove the wins
+10. If audit heavy -> return to step 6
+11. Documentation — update CHANGELOG, roadmap, state.md, docs
+12. Return to step 1
 
 ### Key Principles
 
 - **Never skip benchmarks.** Numbers don't lie. The CSV history is the proof.
 - **Tests + benchmarks are the way.** Minimum 80%+ coverage target.
-- **Own the stack.** If an AGNOS crate wraps an external lib, depend on the AGNOS crate.
+- **Own the stack.** If an AGNOS library wraps an external one, depend on the AGNOS library. Where one falls short, file an issue
+  in its `docs/development/issues/` and keep the dependency.
 - **No magic.** Every operation is measurable, auditable, traceable.
-- **`#[non_exhaustive]`** on all public enums.
-- **`#[must_use]`** on all pure functions.
-- **`#[inline]`** on hot-path functions.
-- **`write!` over `format!`** — avoid temporary allocations.
-- **Cow over clone** — borrow when you can, allocate only when you must.
-- **Vec arena over HashMap** — when indices are known, direct access beats hashing.
-- **Feature-gate optional deps** — consumers pull only what they need.
-- **tracing on all operations** — structured logging for audit trail.
+- **`#must_use`** on functions whose result is all they do, **`#pure`** where it holds.
+- **Refuse, don't abort.** Every allocation can fail: return a code and leave the arguments as they were.
+- **Borrow when you can, allocate only when you must.**
+- **Arrays over maps** — when indices are known, direct access beats hashing.
+- **Optional dependencies are bridge bundles** — consumers pull only what they need.
+- **An event for every operation** — through sakshi, with `-D MUHARRIR_LOGGING`.
 
 ## DO NOT
 
 - **NEVER use `gh` CLI** — use `curl` to GitHub API only
 - Do not add unnecessary dependencies — keep it lean
-- Do not `unwrap()` or `panic!()` in library code
+- Do not abort or exit in library code
 - Do not skip benchmarks before claiming performance improvements
-- Do not commit `target/` or `Cargo.lock` (library crate)
+- Do not raise the error limit, and do not copy an expected value from a run
+- Do not edit `lib/`, `dist/` or `tests/golden/` by hand, nor anything in `rust-old/`
+- Do not commit `build/`, `target/` or `Cargo.lock`

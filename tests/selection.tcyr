@@ -1,0 +1,269 @@
+# selection.tcyr — the selection of 0.24.0's `selection` and the panels beside it: its 21 tests, and what lies between.
+
+include "tests/core.cyr"
+
+# Checks the items of `s`, as numbers with a blank between them.
+fn holds(s: *MuharrirSelection, want: cstring, what): i64 {
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    var i = 0;
+    while (i < muharrir_selection_len(s)) {
+        if (i > 0) { fine(_muharrir_buf_cstr(&out, " "), what); }
+        fine(_muharrir_buf_int(&out, muharrir_selection_at(s, i)), what);
+        i = i + 1;
+    }
+    says(muharrir_buf_str(&out), want, what);
+    return muharrir_buf_drop(&out);
+}
+
+# The primary item, or -1.
+fn primary(s: *MuharrirSelection): i64 {
+    var item = 77;
+    if (muharrir_selection_primary(s, &item) == 0) { return -1; }
+    return item;
+}
+
+# Selects 1, 2, … n in a new selection.
+fn many(s: *MuharrirSelection, n): i64 {
+    var items: i64[8];
+    var i = 0;
+    while (i < n) {
+        items[i] = i + 1;
+        i = i + 1;
+    }
+    muharrir_selection_init(s, 0);
+    return fine(muharrir_selection_select_many(s, &items, n), "select_many");
+}
+
+fn test_selection(): i64 {
+    test_group("selection_empty, selection_default");
+    var s: MuharrirSelection;
+    muharrir_selection_init(&s, 0);
+    assert_eq(muharrir_selection_is_empty(&s), 1, "a new selection is empty");
+    assert_eq(muharrir_selection_len(&s), 0, "its length");
+    assert_eq(primary(&s), -1, "it has no primary");
+    assert_eq(muharrir_selection_is_single(&s), 0, "nor a single item");
+
+    test_group("selection_select_single, selection_select_replaces");
+    fine(muharrir_selection_select(&s, 42), "select");
+    assert_eq(muharrir_selection_is_single(&s), 1, "one item");
+    assert_eq(muharrir_selection_contains(&s, 42), 1, "the one selected");
+    assert_eq(primary(&s), 42, "is primary");
+    fine(muharrir_selection_select(&s, 1), "select");
+    fine(muharrir_selection_select(&s, 2), "select");
+    holds(&s, "2", "a selection replaces the one before");
+    assert_eq(muharrir_selection_contains(&s, 1), 0, "which is gone");
+
+    test_group("selection_toggle_add_remove");
+    muharrir_selection_clear(&s);
+    fine(muharrir_selection_toggle(&s, 1), "toggle");
+    assert_eq(muharrir_selection_contains(&s, 1), 1, "toggled on");
+    fine(muharrir_selection_toggle(&s, 2), "toggle");
+    assert_eq(muharrir_selection_len(&s), 2, "and another");
+    fine(muharrir_selection_toggle(&s, 1), "toggle");
+    holds(&s, "2", "toggled off");
+
+    test_group("selection_add_no_duplicates");
+    muharrir_selection_clear(&s);
+    fine(muharrir_selection_add(&s, 1), "add");
+    fine(muharrir_selection_add(&s, 1), "add again");
+    fine(muharrir_selection_add(&s, 2), "add");
+    assert_eq(muharrir_selection_len(&s), 2, "an item is there once");
+    muharrir_selection_drop(&s);
+
+    test_group("selection_remove, selection_clear");
+    many(&s, 3);
+    muharrir_selection_remove(&s, 2);
+    holds(&s, "1 3", "2 is gone");
+    muharrir_selection_remove(&s, 9);
+    holds(&s, "1 3", "removing what is not there does nothing");
+    muharrir_selection_clear(&s);
+    assert_eq(muharrir_selection_is_empty(&s), 1, "cleared");
+    assert_eq(primary(&s), -1, "no primary");
+    muharrir_selection_drop(&s);
+
+    test_group("selection_primary_tracks_last");
+    many(&s, 3);
+    assert_eq(primary(&s), 3, "the last is primary");
+    fine(muharrir_selection_toggle(&s, 2), "toggle 2 off");
+    assert_eq(primary(&s), 3, "it stays so");
+    fine(muharrir_selection_toggle(&s, 5), "toggle 5 on");
+    assert_eq(primary(&s), 5, "the new one is primary");
+    muharrir_selection_drop(&s);
+
+    test_group("selection_select_many_deduplicates, selection_select_many_empty");
+    muharrir_selection_init(&s, 0);
+    var twice: i64[5];
+    twice[0] = 1;
+    twice[1] = 2;
+    twice[2] = 1;
+    twice[3] = 3;
+    twice[4] = 2;
+    fine(muharrir_selection_select_many(&s, &twice, 5), "select_many");
+    holds(&s, "1 2 3", "each once, in the order they came");
+    assert_eq(primary(&s), 3, "the last of them is primary");
+    fine(muharrir_selection_select_many(&s, &twice, 0), "select nothing");
+    assert_eq(muharrir_selection_is_empty(&s), 1, "nothing selected");
+    assert_eq(primary(&s), -1, "nor primary");
+    muharrir_selection_drop(&s);
+
+    test_group("selection_remove_preserves_primary");
+    many(&s, 5);
+    assert_eq(primary(&s), 5, "5 is primary");
+    muharrir_selection_remove(&s, 2);
+    holds(&s, "1 3 4 5", "2 is gone");
+    assert_eq(primary(&s), 5, "5 still is");
+    muharrir_selection_remove(&s, 5);
+    holds(&s, "1 3 4", "5 is gone");
+    assert_eq(primary(&s), 4, "the last takes its place");
+    muharrir_selection_drop(&s);
+
+    test_group("selection_toggle_off_preserves_primary");
+    many(&s, 3);
+    fine(muharrir_selection_toggle(&s, 1), "toggle 1 off");
+    holds(&s, "2 3", "1 is gone");
+    assert_eq(primary(&s), 3, "3 is still primary, not 2");
+    muharrir_selection_drop(&s);
+
+    test_group("selection_remove_after_primary_no_shift");
+    many(&s, 3);
+    fine(muharrir_selection_add(&s, 1), "add 1 again");
+    assert_eq(primary(&s), 1, "it becomes primary");
+    muharrir_selection_remove(&s, 3);
+    assert_eq(primary(&s), 1, "and stays so");
+    return muharrir_selection_drop(&s);
+}
+
+# Two names are the same item when their bytes are.
+fn same_name(a, b): i64 { return streq(a, b); }
+
+fn test_equality(): i64 {
+    test_group("items with an equality of their own, as Rust's PartialEq gives");
+    var s: MuharrirSelection;
+    muharrir_selection_init(&s, &same_name);
+    var other[4];
+    memcpy(&other, "abc\0", 4);
+    fine(muharrir_selection_add(&s, "abc"), "add");
+    fine(muharrir_selection_add(&s, &other), "add the same name from another place");
+    assert_eq(muharrir_selection_len(&s), 1, "one item");
+    assert_eq(muharrir_selection_contains(&s, &other), 1, "it is there");
+    muharrir_selection_remove(&s, &other);
+    assert_eq(muharrir_selection_is_empty(&s), 1, "and gone");
+    return muharrir_selection_drop(&s);
+}
+
+fn test_panels(): i64 {
+    var p: MuharrirPanelStates;
+    test_group("panel_states_default_empty, panel_states_register_and_query");
+    muharrir_panels_init(&p);
+    assert_eq(muharrir_panels_is_empty(&p), 1, "no panels at first");
+    fine(muharrir_panels_register(&p, "inspector", 1), "register");
+    fine(muharrir_panels_register(&p, "hierarchy", 1), "register");
+    fine(muharrir_panels_register(&p, "viewport", 0), "register");
+    assert_eq(muharrir_panels_is_visible(&p, "inspector"), 1, "inspector");
+    assert_eq(muharrir_panels_is_visible(&p, "hierarchy"), 1, "hierarchy");
+    assert_eq(muharrir_panels_is_visible(&p, "viewport"), 0, "viewport");
+    assert_eq(muharrir_panels_is_visible(&p, "unknown"), 0, "one that is not registered");
+    assert_eq(muharrir_panels_len(&p), 3, "three panels");
+    says(muharrir_panels_name(&p, 0), "hierarchy", "in the order of their names");
+    says(muharrir_panels_name(&p, 1), "inspector", "in the order of their names");
+    says(muharrir_panels_name(&p, 2), "viewport", "in the order of their names");
+    assert_eq(muharrir_panels_visible_at(&p, 2), 0, "and whether each is seen");
+    fine(muharrir_panels_register(&p, "viewport", 1), "register again");
+    assert_eq(muharrir_panels_len(&p), 3, "no new panel");
+    assert_eq(muharrir_panels_is_visible(&p, "viewport"), 1, "with the new state");
+
+    test_group("panel_states_set_visible, panel_states_toggle, panel_states_toggle_unregistered");
+    assert_eq(muharrir_panels_set_visible(&p, "inspector", 0), 1, "a panel that is there");
+    assert_eq(muharrir_panels_is_visible(&p, "inspector"), 0, "is hidden");
+    assert_eq(muharrir_panels_set_visible(&p, "nope", 1), 0, "one that is not");
+    assert_eq(muharrir_panels_len(&p), 3, "is not added");
+    assert_eq(muharrir_panels_toggle(&p, "inspector"), 1, "toggled on");
+    assert_eq(muharrir_panels_toggle(&p, "inspector"), 0, "toggled off");
+    assert_eq(muharrir_panels_is_visible(&p, "inspector"), 0, "and so it is");
+    assert_eq(muharrir_panels_toggle(&p, "nope"), -1, "one that is not registered");
+
+    test_group("panel_states_show_hide_all");
+    muharrir_panels_hide_all(&p);
+    var i = 0;
+    while (i < 3) {
+        assert_eq(muharrir_panels_visible_at(&p, i), 0, "hidden");
+        i = i + 1;
+    }
+    muharrir_panels_show_all(&p);
+    i = 0;
+    while (i < 3) {
+        assert_eq(muharrir_panels_visible_at(&p, i), 1, "shown");
+        i = i + 1;
+    }
+    muharrir_panels_drop(&p);
+
+    test_group("panel_states_serde_roundtrip");
+    muharrir_panels_init(&p);
+    fine(muharrir_panels_register(&p, "inspector", 1), "register");
+    fine(muharrir_panels_register(&p, "hierarchy", 0), "register");
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    fine(muharrir_panels_to_json(&p, &out), "to_json");
+    says(muharrir_buf_str(&out), "{\"panels\":{\"hierarchy\":false,\"inspector\":true}}", "the JSON");
+    var q: MuharrirPanelStates;
+    muharrir_panels_init(&q);
+    fine(muharrir_panels_from_json(&q, muharrir_buf_str(&out), 0), "from_json");
+    assert_eq(muharrir_panels_len(&q), 2, "two panels");
+    assert_eq(muharrir_panels_is_visible(&q, "inspector"), 1, "inspector");
+    assert_eq(muharrir_panels_is_visible(&q, "hierarchy"), 0, "hierarchy");
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    muharrir_panels_from_json(&q, "{\"panels\":{\"a\":1}}", &err);
+    assert_eq(err.code, MUHARRIR_ERR_JSON, "a state that is not a bool");
+    assert_eq(muharrir_panels_len(&q), 2, "leaves what was there");
+    muharrir_error_drop(&err);
+    muharrir_buf_drop(&out);
+    muharrir_panels_drop(&q);
+    return muharrir_panels_drop(&p);
+}
+
+# Refuses the memory of each step in turn: the call says so and changes nothing.
+fn test_no_memory(): i64 {
+    test_group("without memory");
+    var s: MuharrirSelection;
+    many(&s, 3);
+    var items: i64[40];
+    var i = 0;
+    while (i < 40) {
+        items[i] = 100 + i;
+        i = i + 1;
+    }
+    fl_fail_after(0);
+    assert_eq(muharrir_selection_select_many(&s, &items, 40), MUHARRIR_ERR_OUT_OF_MEMORY, "select_many");
+    fl_fail_after(-1);
+    holds(&s, "1 2 3", "the selection is as it was");
+    assert_eq(primary(&s), 3, "and its primary");
+    muharrir_selection_drop(&s);
+
+    var p: MuharrirPanelStates;
+    muharrir_panels_init(&p);
+    var refused = 0;
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 10) {
+        assert_eq(muharrir_panels_len(&p), 0, "no panel is half there");
+        fl_fail_after(refused);
+        e = muharrir_panels_register(&p, "inspector", 1);
+        fl_fail_after(-1);
+        refused = refused + 1;
+    }
+    fine(e, "register once there is enough");
+    assert_eq(refused, 3, "after two refusals");
+    return muharrir_panels_drop(&p);
+}
+
+fn main(): i64 {
+    begin();
+    test_selection();
+    test_equality();
+    test_panels();
+    test_no_memory();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

@@ -1,0 +1,348 @@
+# recent.cyr — the files or projects opened last, the newest first, up to a number of them (0.24.0's `recent`).
+#
+# Two paths are the same as Rust's `Path` has it: by their components, so `a//b`, `a/./b` and `a/b/` are all `a/b`. A
+# path's separator is `/` here on every target, which Windows takes too; `\` is an ordinary byte.
+
+# `max_entries` is unsigned, so -1 is no limit, and one of 0 keeps nothing. Each entry is a MuharrirText.
+struct MuharrirRecentFiles { entries: MuharrirBuf; max_entries; }
+
+# How many files a list keeps unless it is told otherwise.
+const _MUHARRIR_RECENT = 10;
+
+# The entries' buffer inside `r`.
+#must_use
+fn _muharrir_recent_buf(r: *MuharrirRecentFiles): *MuharrirBuf { return r; }
+
+# Makes `r` an empty list that keeps 10 files.
+fn muharrir_recent_init(r: *MuharrirRecentFiles): i64 { return muharrir_recent_init_with(r, _MUHARRIR_RECENT); }
+
+# As muharrir_recent_init, but it keeps `max_entries` files, an unsigned number.
+fn muharrir_recent_init_with(r: *MuharrirRecentFiles, max_entries): i64 {
+    r.max_entries = max_entries;
+    return muharrir_buf_init(_muharrir_recent_buf(r));
+}
+
+# Frees every entry and leaves `r` empty, its limit as it was.
+fn muharrir_recent_drop(r: *MuharrirRecentFiles): i64 {
+    _muharrir_recent_cut(r, 0);
+    return muharrir_buf_drop(_muharrir_recent_buf(r));
+}
+
+# Frees the entries from `n` on.
+fn _muharrir_recent_cut(r: *MuharrirRecentFiles, n): i64 {
+    var b: *MuharrirBuf = _muharrir_recent_buf(r);
+    while (_muharrir_below(n, b.len) == 1) {
+        b.len = b.len - 1;
+        _muharrir_text_drop(_muharrir_recent_at(r, b.len));
+    }
+    return 0;
+}
+
+#must_use
+fn _muharrir_recent_at(r: *MuharrirRecentFiles, i): *MuharrirText { return r.entries.ptr + sizeof(MuharrirText) * i; }
+
+# Frees the entries that are `path`.
+fn _muharrir_recent_take(r: *MuharrirRecentFiles, path: Str): i64 {
+    var i = r.entries.len - 1;
+    while (i >= 0) {
+        if (_muharrir_path_cmp(muharrir_recent_entry(r, i), path) == 0) { _muharrir_recent_remove(r, i); }
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn _muharrir_recent_remove(r: *MuharrirRecentFiles, i): i64 {
+    _muharrir_text_drop(_muharrir_recent_at(r, i));
+    return _muharrir_buf_remove(_muharrir_recent_buf(r), i, sizeof(MuharrirText));
+}
+
+# Puts `path`, which is copied, first; if it was in the list it moves there. The oldest entries leave when the list is
+# over its limit. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `r` as it was, if memory is refused.
+#must_use
+fn muharrir_recent_add(r: *MuharrirRecentFiles, path: Str): i64 {
+    var b: *MuharrirBuf = _muharrir_recent_buf(r);
+    var t: MuharrirText;
+    var e = _muharrir_text_set(&t, path);         # first: `path` may be one of the entries
+    if (e == MUHARRIR_ERR_NONE) { e = _muharrir_buf_reserve(b, b.len + 1, sizeof(MuharrirText)); }
+    if (e != MUHARRIR_ERR_NONE) {
+        _muharrir_text_drop(&t);
+        return e;
+    }
+    _muharrir_recent_take(r, _muharrir_text_str(&t));
+    memmove(b.ptr + sizeof(MuharrirText), b.ptr, sizeof(MuharrirText) * b.len);
+    memcpy(b.ptr, &t, sizeof(MuharrirText));
+    b.len = b.len + 1;
+    _muharrir_recent_cut(r, r.max_entries);
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::recent", "recent file added", "#count", b.len, 0, 0, 0, 0);
+    #endif
+    return e;
+}
+
+# Takes `path` out of the list, if it is there. It must not be one of the entries itself.
+fn muharrir_recent_remove(r: *MuharrirRecentFiles, path: Str): i64 {
+    var before = r.entries.len;
+    _muharrir_recent_take(r, path);
+    #ifdef MUHARRIR_LOGGING
+    if (r.entries.len < before) {
+        _muharrir_event(SK_DEBUG, "muharrir::recent", "recent file removed", "#count", r.entries.len, 0, 0, 0, 0);
+    }
+    #endif
+    return 0;
+}
+
+# Entry `i`, 0 ≤ i < the length, the newest first, ended by a NUL that is not counted. It lasts until the list changes.
+#must_use
+fn muharrir_recent_entry(r: *MuharrirRecentFiles, i): Str { return _muharrir_text_str(_muharrir_recent_at(r, i)); }
+
+# The newest entry, or 0 when there is none.
+#must_use
+fn muharrir_recent_most_recent(r: *MuharrirRecentFiles): Str {
+    if (r.entries.len == 0) { return 0; }
+    return muharrir_recent_entry(r, 0);
+}
+
+# How many files the list holds.
+#must_use
+fn muharrir_recent_len(r: *MuharrirRecentFiles): i64 { return r.entries.len; }
+
+# 1 when it holds none.
+#must_use
+fn muharrir_recent_is_empty(r: *MuharrirRecentFiles): i64 { return r.entries.len == 0; }
+
+# How many it keeps, unsigned.
+#must_use
+fn muharrir_recent_max_entries(r: *MuharrirRecentFiles): i64 { return r.max_entries; }
+
+# Empties the list.
+fn muharrir_recent_clear(r: *MuharrirRecentFiles): i64 {
+    _muharrir_recent_cut(r, 0);
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::recent", "recent files cleared", 0, 0, 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+# Takes out the entries that name nothing on the disk. One that cannot be looked at, for want of permission or because
+# its path is malformed, stays.
+fn muharrir_recent_prune_missing(r: *MuharrirRecentFiles): i64 {
+    var before = r.entries.len;
+    var i = before - 1;
+    while (i >= 0) {
+        if (_muharrir_path_missing(muharrir_recent_entry(r, i)) == 1) { _muharrir_recent_remove(r, i); }
+        i = i - 1;
+    }
+    #ifdef MUHARRIR_LOGGING
+    if (r.entries.len < before) {
+        _muharrir_event(SK_DEBUG, "muharrir::recent", "pruned missing recent files", "#removed",
+          before - r.entries.len, 0, 0,
+          0, 0);
+    }
+    #endif
+    return 0;
+}
+
+# 1 when the system says there is nothing at `path`, whose bytes a NUL follows. A link that leads nowhere is nothing.
+#must_use
+fn _muharrir_path_missing(path: Str): i64 {
+    var n = str_len(path);
+    if (n == 0) { return 1; }
+    var p = str_data(path);
+    if (memchr(p, 0, n) >= 0) { return 0; }       # no path at all, so it cannot be looked at
+    #ifdef CYRIUS_TARGET_WIN
+    var fd = file_open(p, O_RDONLY, 0);
+    if (fd >= 0) { file_close(fd); }
+    return fd == -2;                              # ENOENT
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var st[256];
+    return xstat(p, &st) == -2;
+    #endif
+}
+
+# −1, 0 or 1 as path a comes before, is, or comes after b: both start at the root or neither does, and then their
+# components decide. A "." counts only at the start of a relative path.
+#must_use
+fn _muharrir_path_cmp(a: Str, b: Str): i64 {
+    var p = str_data(a);
+    var q = str_data(b);
+    var n = str_len(a);
+    var m = str_len(b);
+    var i = 0;
+    var j = 0;
+    var rooted = n > 0 && load8(p) == 47;
+    var other = m > 0 && load8(q) == 47;
+    if (rooted != other) { return other - rooted; }
+    loop {
+        var x: MuharrirText;
+        var y: MuharrirText;
+        i = _muharrir_path_part(p, n, i, &x);
+        j = _muharrir_path_part(q, m, j, &y);
+        if (x.len == 0 || y.len == 0) { return (x.len > 0) - (y.len > 0); }
+        var side = _muharrir_str_cmp(_muharrir_text_str(&x), _muharrir_text_str(&y));
+        if (side != 0) { return side; }
+    }
+    return 0;
+}
+
+# Puts the component of the `n` bytes at p that starts at `i` or later into `part`, empty when there is none, and
+# returns where it ends.
+fn _muharrir_path_part(p, n, i, part: *MuharrirText): i64 {
+    loop {
+        while (i < n && load8(p + i) == 47) { i = i + 1; }
+        var from = i;
+        while (i < n && load8(p + i) != 47) { i = i + 1; }
+        part.data = p + from;
+        part.len = i - from;
+        if (part.len != 1 || from == 0) { return i; }
+        if (load8(p + from) != 46) { return i; }
+    }
+    return i;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# 1 when the bytes of `s` are UTF-8.
+#must_use
+fn _muharrir_is_utf8(s: Str): i64 {
+    var p = str_data(s);
+    var n = str_len(s);
+    var i = 0;
+    while (i < n) {
+        var a = load8(p + i);
+        var more = 0;                             # the bytes that follow, the first of them from lo to hi
+        var lo = 0x80;
+        var hi = 0xBF;
+        if (a >= 0xC2 && a <= 0xDF) {
+            more = 1;
+        } elif (a >= 0xE0 && a <= 0xEF) {
+            more = 2;
+            if (a == 0xE0) { lo = 0xA0; }
+            if (a == 0xED) { hi = 0x9F; }
+        } elif (a >= 0xF0 && a <= 0xF4) {
+            more = 3;
+            if (a == 0xF0) { lo = 0x90; }
+            if (a == 0xF4) { hi = 0x8F; }
+        } elif (a >= 0x80) {
+            return 0;
+        }
+        i = i + 1;
+        while (more > 0) {
+            if (i >= n) { return 0; }
+            var b = load8(p + i);
+            if (b < lo || b > hi) { return 0; }
+            lo = 0x80;
+            hi = 0xBF;
+            i = i + 1;
+            more = more - 1;
+        }
+    }
+    return 1;
+}
+
+# Appends the list as `{"entries":[…],"max_entries":…}`. Paths that are not UTF-8 cannot be written there and are left
+# out. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `out` as it was, if memory is refused.
+#must_use
+fn muharrir_recent_to_json(r: *MuharrirRecentFiles, out: *MuharrirBuf): i64 {
+    var before = out.len;
+    var e = _muharrir_buf_cstr(out, "{\"entries\":[");
+    var skipped = 0;
+    var i = 0;
+    while (i < r.entries.len) {
+        var path: Str = muharrir_recent_entry(r, i);
+        if (_muharrir_is_utf8(path) == 1) {
+            e = e | _muharrir_json_put_comma(out) | _muharrir_json_put_str(out, path);
+        } else {
+            skipped = skipped + 1;
+        }
+        i = i + 1;
+    }
+    #ifdef MUHARRIR_LOGGING
+    if (skipped > 0) {
+        _muharrir_event(SK_WARN, "muharrir::recent", "non-UTF-8 recent files not persisted", "#skipped", skipped, 0, 0,
+          0, 0);
+    }
+    #endif
+    e = e | _muharrir_buf_cstr(out, "],\"max_entries\":") | _muharrir_buf_u64(out, r.max_entries)
+    | _muharrir_buf_cstr(out, "}");
+    return _muharrir_json_wrote(out, before, e);
+}
+
+# Reads what muharrir_recent_to_json writes into `r`, which may hold entries: they are freed once the read has
+# succeeded. Paths that come again and those past the limit are left out, in case the file was edited by hand. `err` may
+# be 0.
+fn muharrir_recent_from_json(r: *MuharrirRecentFiles, text: Str, err: *MuharrirError): i64 {
+    var j: MuharrirJson;
+    var v = _muharrir_json_struct(&j, _muharrir_json_open(&j, text, err), 2);
+    var list = _muharrir_json_array(&j, _muharrir_json_field(&j, v, 0, "entries"));
+    var n = 0;
+    if (list != 0) { n = bayan_json_v_arr_len(list); }
+    var i = 0;
+    while (i < n && j.code == MUHARRIR_ERR_NONE) {
+        var s: Str = _muharrir_json_str(&j, bayan_json_v_arr_get(list, i));
+        i = i + 1;
+    }
+    var fresh: MuharrirRecentFiles;
+    muharrir_recent_init_with(&fresh, _muharrir_json_u64(&j, _muharrir_json_field(&j, v, 1, "max_entries")));
+    if (j.code == MUHARRIR_ERR_NONE) {
+        j.code = _muharrir_recent_fill(&fresh, _muharrir_json_mem(&j), list, n);
+        if (j.code != MUHARRIR_ERR_NONE) { muharrir_error_set(err, j.code, _muharrir_empty()); }
+    }
+    var e = _muharrir_json_close(&j);
+    if (e != MUHARRIR_ERR_NONE) {
+        muharrir_recent_drop(&fresh);
+        return e;
+    }
+    muharrir_recent_drop(r);
+    memcpy(r, &fresh, sizeof(MuharrirRecentFiles));
+    return e;
+}
+
+# Copies the first of each of the `n` strings of `list` into `r`, up to its limit.
+fn _muharrir_recent_fill(r: *MuharrirRecentFiles, mem: *MuharrirRegion, list, n): i64 {
+    if (n == 0) { return MUHARRIR_ERR_NONE; }
+    # In the order of paths, those that come again follow the first, and lose their place in `item`.
+    var item = _muharrir_region_alloc(mem, 8 * n);
+    var sorted = _muharrir_region_alloc(mem, 8 * n);
+    var spare = _muharrir_region_alloc(mem, 8 * n);
+    if (mem.refused == 1) { return MUHARRIR_ERR_OUT_OF_MEMORY; }
+    var i = 0;
+    while (i < n) {
+        store64(item + 8 * i, bayan_json_v_str(bayan_json_v_arr_get(list, i)));
+        store64(sorted + 8 * i, item + 8 * i);
+        i = i + 1;
+    }
+    _muharrir_sort(sorted, spare, n, &_muharrir_recent_cmp);
+    var first = load64(sorted);
+    i = 1;
+    while (i < n) {
+        var at = load64(sorted + 8 * i);
+        if (_muharrir_recent_cmp(first, at) == 0) {
+            store64(at, 0);
+        } else {
+            first = at;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n && _muharrir_below(r.entries.len, r.max_entries) == 1) {
+        if (load64(item + 8 * i) != 0) {
+            var t: MuharrirText;
+            var e = _muharrir_text_set(&t, _muharrir_text_str(load64(item + 8 * i)));
+            if (e == MUHARRIR_ERR_NONE) {
+                e = _muharrir_buf_append(_muharrir_recent_buf(r), &t, 1, sizeof(MuharrirText));
+            }
+            if (e != MUHARRIR_ERR_NONE) {
+                _muharrir_text_drop(&t);
+                return e;
+            }
+        }
+        i = i + 1;
+    }
+    return MUHARRIR_ERR_NONE;
+}
+
+# How the paths whose addresses are at a and b compare.
+fn _muharrir_recent_cmp(a, b): i64 {
+    return _muharrir_path_cmp(_muharrir_text_str(load64(a)), _muharrir_text_str(load64(b)));
+}

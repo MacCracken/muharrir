@@ -1,0 +1,144 @@
+# basic.cyr — a scene's tree, a sheet of properties, an expression and the hardware: 0.24.0's examples/basic.rs.
+#
+#   cyrius build docs/examples/basic.cyr build/basic && ./build/basic
+#
+# It prints basic.expected, but for the two lines that say what this machine has.
+
+include "lib/fs.cyr"
+include "lib/args.cyr"
+include "lib/thread.cyr"
+include "lib/process.cyr"
+include "lib/abaco.cyr"
+include "lib/ai-hwaccel.cyr"
+include "dist/muharrir.cyr"
+include "dist/muharrir-expr.cyr"
+include "dist/muharrir-hw.cyr"
+
+# ── the scene ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The caller's own functions: whether `id` has a parent, which goes to `out`, and its name.
+fn parent_of(scene, id, out): i64 {
+    if (id == 1) { return 0; }
+    store64(out, 1);
+    if (id == 4) { store64(out, 2); }
+    return 1;
+}
+fn name_of(scene, id): Str {
+    match id {
+        1 => { return str_from("Root"); }
+        2 => { return str_from("Child A"); }
+        3 => { return str_from("Child B"); }
+        _ => { return str_from("Grandchild"); }
+    }
+    return str_from("");
+}
+
+fn show_tree(): i64 {
+    var ids: i64[4];
+    var i = 0;
+    while (i < 4) {
+        ids[i] = i + 1;
+        i = i + 1;
+    }
+    var h: MuharrirHierarchy;
+    muharrir_hierarchy_init(&h);
+    var e = muharrir_hierarchy_build(&h, &ids, 4, &parent_of, &name_of, 0);
+    println("Hierarchy:");
+    i = 0;
+    while (i < muharrir_hierarchy_len(&h)) {
+        var n: *MuharrirNode = muharrir_hierarchy_at(&h, i);
+        var spaces = muharrir_node_depth(n) + 1;
+        while (spaces > 0) {
+            print("  ", 2);
+            spaces = spaces - 1;
+        }
+        println_str(muharrir_node_name(n));
+        i = i + 1;
+    }
+    muharrir_hierarchy_drop(&h);
+    return e;
+}
+
+# ── its properties ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn show_sheet(): i64 {
+    var s: MuharrirPropertySheet;
+    muharrir_sheet_init(&s);
+    var e = muharrir_sheet_push(&s, "Transform", "position", "(1, 2, 3)");
+    e = e | muharrir_sheet_push(&s, "Transform", "rotation", "(0, 0, 0)");
+    e = e | muharrir_sheet_push(&s, "Material", "color", "red");
+
+    println("\nInspector:");
+    var categories: MuharrirBuf;                  # a property of each category, the first
+    var some: MuharrirBuf;                        # the properties of one
+    muharrir_buf_init(&categories);
+    muharrir_buf_init(&some);
+    e = e | muharrir_sheet_categories(&s, &categories);
+    var i = 0;
+    while (i < categories.len) {
+        var category: Str = load64(categories.ptr + 8 * i);
+        print("  [", 3);
+        print(str_data(category), str_len(category));
+        println("]");
+        some.len = 0;
+        e = e | muharrir_sheet_by_category(&s, category, &some);
+        var k = 0;
+        while (k < some.len) {
+            var p = load64(some.ptr + 8 * k);
+            var name: Str = muharrir_property_name(p);
+            print("    ", 4);
+            print(str_data(name), str_len(name));
+            print(": ", 2);
+            println_str(muharrir_property_value(p));
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    muharrir_buf_drop(&some);
+    muharrir_buf_drop(&categories);
+    muharrir_sheet_drop(&s);
+    return e;
+}
+
+# ── a number that was typed in ──────────────────────────────────────────────────────────────────────────────────────
+
+fn show_value(): i64 {
+    var v: f64 = 0.0;
+    var e = muharrir_eval_f64("2 * pi + sqrt(9)", &v, 0);
+    var digits[32];
+    print("\nExpression: 2 * pi + sqrt(9) = ", 32);
+    print(&digits, fmt_float_fixed_buf(v, &digits, 4));
+    print("\n", 1);
+    return e;
+}
+
+# ── the hardware ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn show_hardware(): i64 {
+    var hw: MuharrirHardware;
+    var memory: MuharrirBuf;
+    muharrir_buf_init(&memory);
+    var e = muharrir_hw_detect(&hw) | muharrir_hw_gpu_memory_display(&hw, &memory);
+    var name: Str = muharrir_hw_device_name(&hw);
+    var quality: cstring = muharrir_quality_name(muharrir_hw_quality(&hw));
+    print("\nHardware: ", 11);
+    print(str_data(name), str_len(name));
+    print(" (", 2);
+    print(quality, strlen(quality));
+    println(")");
+    print("  GPU memory: ", 14);
+    println_str(muharrir_buf_str(&memory));
+    muharrir_buf_drop(&memory);
+    muharrir_hw_drop(&hw);
+    return e;
+}
+
+# Runs the example. Every function gives MUHARRIR_ERR_NONE, which is 0, or a code.
+fn main(): i64 {
+    alloc_init();
+    var e = show_tree() | show_sheet() | show_value() | show_hardware();
+    println("\nMuharrir — shared editor primitives for AGNOS");
+    return e != MUHARRIR_ERR_NONE;
+}
+var r = main();
+sys_exit_group(r);

@@ -1,0 +1,8 @@
+# eval_lines.cyr — the exact evaluator on every line of the standard input, for scripts/oracle/expr_check.py.
+
+include "src/owned.cyr"
+include "src/error.cyr"
+include "src/logging.cyr"
+include "scripts/oracle/exact/real.cyr"
+include "scripts/oracle/exact/expr.cyr"
+include "scripts/oracle/lines.cyr"

@@ -1,0 +1,161 @@
+# error.cyr — muharrir's errors: a code for the program, and the text that 0.24.0's `Error`, `ExprError`, `EvalError`
+# and `PrefsError` show.
+#
+# A fallible function returns a code, MUHARRIR_ERR_NONE when it succeeded, and most take an `err: *MuharrirError`, which
+# may be 0, for the text. It is written only on a failure. Codes are append-only and never renumbered.
+
+# The longest expression that muharrir_eval_f64 takes, in bytes.
+const MUHARRIR_MAX_EXPR_LEN = 1024;
+
+enum MuharrirErrorCode {
+    MUHARRIR_ERR_NONE = 0;
+    # The four variants of 0.24.0's `Error`, which its consumers build themselves.
+    MUHARRIR_ERR_EXPR = 1;
+    MUHARRIR_ERR_HISTORY = 2;
+    MUHARRIR_ERR_COMMAND = 3;
+    MUHARRIR_ERR_SERDE = 4;
+    # An allocation was refused, where Rust aborts the process.
+    MUHARRIR_ERR_OUT_OF_MEMORY = 5;
+    # `PrefsError`: reading or writing a file (`number` is the system's error, 0 when there is none), and its JSON.
+    MUHARRIR_ERR_IO = 6;
+    MUHARRIR_ERR_JSON = 7;
+    # `ExprError`.
+    MUHARRIR_ERR_EXPR_EMPTY = 8;
+    # `number` is the length in bytes.
+    MUHARRIR_ERR_EXPR_TOO_LONG = 9;
+    MUHARRIR_ERR_EXPR_UNSUPPORTED = 10;
+    # `value` is the infinity or the NaN.
+    MUHARRIR_ERR_EXPR_NOT_FINITE = 11;
+    MUHARRIR_ERR_EXPR_PARSE_FAILED = 12;
+    # `ExprError::Eval`, a code for each `EvalError`: muharrir_error_is_eval.
+    MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO = 13;
+    MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION = 14;
+    MUHARRIR_ERR_EVAL_UNKNOWN_VARIABLE = 15;
+    MUHARRIR_ERR_EVAL_PARSE = 16;
+    MUHARRIR_ERR_EVAL_MATH = 17;
+    MUHARRIR_ERR_EVAL_INVALID = 18;
+}
+
+# An error: its code, a MUHARRIR_ERR_EXPR_TOO_LONG's length or a MUHARRIR_ERR_IO's number, the value of a
+# MUHARRIR_ERR_EXPR_NOT_FINITE, and its message. Call muharrir_error_init on a new record before anything else, and
+# muharrir_error_drop when done with it.
+struct MuharrirError { code; number; value: f64; msg: MuharrirBuf; }
+
+# Makes `err` no error. It frees nothing.
+fn muharrir_error_init(err: *MuharrirError): i64 {
+    err.code = MUHARRIR_ERR_NONE;
+    err.number = 0;
+    err.value = 0.0;
+    return muharrir_buf_init(_muharrir_error_msg(err));
+}
+
+# Frees the message and makes `err` no error.
+fn muharrir_error_drop(err: *MuharrirError): i64 {
+    muharrir_buf_drop(_muharrir_error_msg(err));
+    return muharrir_error_init(err);
+}
+
+# The message's buffer inside `err`.
+#must_use
+fn _muharrir_error_msg(err: *MuharrirError): *MuharrirBuf {
+    var p = err;
+    return p + offsetof(MuharrirError, msg);
+}
+
+# Makes `err` the error `code` with `text` as its message, as `Error::History(text)` does in Rust. `err` may be 0. A
+# message that cannot be allocated is left empty: the code stands. Returns `code`.
+fn muharrir_error_set(err: *MuharrirError, code, text: Str): i64 {
+    return _muharrir_error_bytes(err, code, str_data(text), str_len(text));
+}
+
+# The same with the `n` bytes at `p`.
+fn _muharrir_error_bytes(err: *MuharrirError, code, p, n): i64 {
+    if (err == 0) { return code; }
+    var m: *MuharrirBuf = _muharrir_error_msg(err);
+    err.code = code;
+    err.number = 0;
+    err.value = 0.0;
+    m.len = 0;
+    var refused = _muharrir_buf_append(m, p, n, 1);           # and then the message is still empty
+    return code;
+}
+
+# The same with the C strings a, b and c one after another, of which b and c may be 0.
+fn _muharrir_error_text(err: *MuharrirError, code, a: cstring, b: cstring, c: cstring): i64 {
+    if (err == 0) { return code; }
+    _muharrir_error_bytes(err, code, a, strlen(a));
+    var m: *MuharrirBuf = _muharrir_error_msg(err);
+    var e = MUHARRIR_ERR_NONE;
+    if (b != 0) { e = e | _muharrir_buf_cstr(m, b); }
+    if (c != 0) { e = e | _muharrir_buf_cstr(m, c); }
+    if (e != MUHARRIR_ERR_NONE) { m.len = 0; }
+    return code;
+}
+
+# 1 for the codes of `ExprError::Eval`.
+#must_use
+#pure
+fn muharrir_error_is_eval(code): i64 {
+    return code >= MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO && code <= MUHARRIR_ERR_EVAL_INVALID;
+}
+
+# What an error's text says before its message.
+#must_use
+#pure
+fn _muharrir_error_kind(code): cstring {
+    match code {
+        MUHARRIR_ERR_NONE => { return "no error"; }
+        MUHARRIR_ERR_EXPR => { return "expression error: "; }
+        MUHARRIR_ERR_HISTORY => { return "history error: "; }
+        MUHARRIR_ERR_COMMAND => { return "command error: "; }
+        MUHARRIR_ERR_SERDE => { return "serialization error: "; }
+        MUHARRIR_ERR_OUT_OF_MEMORY => { return "out of memory"; }
+        MUHARRIR_ERR_IO => { return "io error: "; }
+        MUHARRIR_ERR_JSON => { return "json error: "; }
+        MUHARRIR_ERR_EXPR_EMPTY => { return "empty expression"; }
+        MUHARRIR_ERR_EXPR_TOO_LONG => { return "expression too long ("; }
+        MUHARRIR_ERR_EXPR_UNSUPPORTED => { return "function not supported in editor fields: "; }
+        MUHARRIR_ERR_EXPR_NOT_FINITE => { return "result is not a finite number: "; }
+        MUHARRIR_ERR_EXPR_PARSE_FAILED => { return "cannot parse: "; }
+        MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO => { return "eval error: Division by zero"; }
+        MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION => { return "eval error: Unknown function: "; }
+        MUHARRIR_ERR_EVAL_UNKNOWN_VARIABLE => { return "eval error: Unknown variable: "; }
+        MUHARRIR_ERR_EVAL_PARSE => { return "eval error: Parse error"; }
+        MUHARRIR_ERR_EVAL_MATH => { return "eval error: Math error"; }
+        MUHARRIR_ERR_EVAL_INVALID => { return "eval error: Invalid expression"; }
+        _ => { return "unknown error"; }
+    }
+    return "unknown error";
+}
+
+# The text Rust gives an f64 that is not finite.
+#must_use
+#pure
+fn _muharrir_error_value(x: f64): cstring {
+    if (x != x) { return "NaN"; }
+    if (x < 0.0) { return "-inf"; }
+    return "inf";
+}
+
+# Appends the error's text to `out`, as Rust's `{}` writes it. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `out` as it was,
+# if memory is refused.
+#must_use
+fn muharrir_error_display(err: *MuharrirError, out: *MuharrirBuf): i64 {
+    var m: *MuharrirBuf = _muharrir_error_msg(err);
+    var before = out.len;
+    var e = _muharrir_buf_cstr(out, _muharrir_error_kind(err.code));
+    if (err.code == MUHARRIR_ERR_EXPR_TOO_LONG) {
+        e = e | _muharrir_buf_int(out, err.number) | _muharrir_buf_cstr(out, " bytes, max ")
+        | _muharrir_buf_int(out, MUHARRIR_MAX_EXPR_LEN) | _muharrir_buf_cstr(out, ")");
+    } elif (err.code == MUHARRIR_ERR_EXPR_NOT_FINITE) {
+        e = e | _muharrir_buf_cstr(out, _muharrir_error_value(err.value));
+    } else {
+        # These two may come without a reason, since abaco gives none.
+        if ((err.code == MUHARRIR_ERR_EVAL_PARSE || err.code == MUHARRIR_ERR_EVAL_MATH) && m.len > 0) {
+            e = e | _muharrir_buf_cstr(out, ": ");
+        }
+        e = e | _muharrir_buf_append(out, m.ptr, m.len, 1);
+    }
+    if (e != MUHARRIR_ERR_NONE) { out.len = before; }
+    return e;
+}

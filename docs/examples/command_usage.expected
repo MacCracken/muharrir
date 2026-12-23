@@ -1,0 +1,7 @@
+After inserts: ["Hello", "World", "!"]
+After replace: ["Hello", "Muharrir", "!"]
+After undo:    ["Hello", "World", "!"]
+After redo:    ["Hello", "Muharrir", "!"]
+
+History: 4 undo, 0 redo
+Audit chain: 2 entries, verified=true

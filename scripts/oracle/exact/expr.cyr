@@ -1,0 +1,1256 @@
+# expr.cyr — an evaluator that takes an expression for what it says and rounds once, offered to abaco. It is no part of
+# the library: see README.md beside it.
+#
+# The language is that of abaco 1.1.0's evaluator, which 0.24.0 wraps: its tokens, its precedence, its functions and
+# the text of its errors. The value is not abaco's: an expression is taken for what it says, a real number, and the
+# result is that number rounded once to the nearest f64 (real.cyr). `0.1 + 0.2` is 0.3 and `sin(pi)` is 0.
+#
+# muharrir_eval_f64 reads the text into a program for a stack machine and runs the program at rising precision until the
+# result is certain.
+#
+# The grammar, loosest first. A `-` binds tighter than `^`, so -2^2 is 4:
+#   expr    = term { ("+" | "-") term }
+
+#   term    = power { ("*" | "/" | "%") power | "%" }     a "%" that no operand follows is a percentage
+#   power   = unary { "!" } [ ("^" | "**") power ]
+#   unary   = { "+" | "-" } primary
+#   primary = number | constant | "(" expr ")" | name "(" [ expr { "," expr } ] ")"
+# and a "*" is put in where 2(3), 2pi, (2)(3), (2)3 or 15%(3) leaves it out.
+
+# The most parentheses and calls one inside another.
+const _MUHARRIR_EXPR_DEPTH = 256;
+
+# Tokens. The first seven are named as Rust's Debug names abaco's, for the one message that shows them.
+enum _MuharrirToken {
+    _MUHARRIR_TOK_STAR = 0;
+    _MUHARRIR_TOK_SLASH = 1;
+    _MUHARRIR_TOK_PERCENT = 2;
+    _MUHARRIR_TOK_POWER = 3;
+    _MUHARRIR_TOK_RPAREN = 4;
+    _MUHARRIR_TOK_COMMA = 5;
+    _MUHARRIR_TOK_BANG = 6;
+    _MUHARRIR_TOK_PLUS = 7;
+    _MUHARRIR_TOK_MINUS = 8;
+    _MUHARRIR_TOK_LPAREN = 9;
+    _MUHARRIR_TOK_NUMBER = 10;
+    _MUHARRIR_TOK_IDENT = 11;
+    _MUHARRIR_TOK_END = 12;
+}
+
+# What the stack machine does. A NUMBER's a and b are where its text is and how long; a CALL's are the function and how
+# many arguments it takes from the stack.
+enum _MuharrirOp {
+    _MUHARRIR_OP_NUMBER = 0;
+    _MUHARRIR_OP_PI = 1;
+    _MUHARRIR_OP_E = 2;
+    _MUHARRIR_OP_TAU = 3;
+    _MUHARRIR_OP_NEG = 4;
+    _MUHARRIR_OP_ADD = 5;
+    _MUHARRIR_OP_SUB = 6;
+    _MUHARRIR_OP_MUL = 7;
+    _MUHARRIR_OP_DIV = 8;
+    _MUHARRIR_OP_REM = 9;
+    _MUHARRIR_OP_PERCENT = 10;
+    _MUHARRIR_OP_POW = 11;
+    _MUHARRIR_OP_FACTORIAL = 12;
+    _MUHARRIR_OP_CALL = 13;
+}
+
+# The functions, in the order of _MUHARRIR_FN_NAMES. Up to FIB they take one argument, up to LCM two, and the rest any
+# number but none.
+enum _MuharrirFn {
+    _MUHARRIR_FN_SQRT = 0;
+    _MUHARRIR_FN_SIN = 1;
+    _MUHARRIR_FN_COS = 2;
+    _MUHARRIR_FN_TAN = 3;
+    _MUHARRIR_FN_LOG = 4;
+    _MUHARRIR_FN_LOG10 = 5;
+    _MUHARRIR_FN_LN = 6;
+    _MUHARRIR_FN_LOG2 = 7;
+    _MUHARRIR_FN_ABS = 8;
+    _MUHARRIR_FN_CEIL = 9;
+    _MUHARRIR_FN_FLOOR = 10;
+    _MUHARRIR_FN_ROUND = 11;
+    _MUHARRIR_FN_EXP = 12;
+    _MUHARRIR_FN_ASIN = 13;
+    _MUHARRIR_FN_ACOS = 14;
+    _MUHARRIR_FN_ATAN = 15;
+    _MUHARRIR_FN_SINH = 16;
+    _MUHARRIR_FN_COSH = 17;
+    _MUHARRIR_FN_TANH = 18;
+    _MUHARRIR_FN_ASINH = 19;
+    _MUHARRIR_FN_ACOSH = 20;
+    _MUHARRIR_FN_ATANH = 21;
+    _MUHARRIR_FN_TRUNC = 22;
+    _MUHARRIR_FN_FRACT = 23;
+    _MUHARRIR_FN_SIGN = 24;
+    _MUHARRIR_FN_SGN = 25;
+    _MUHARRIR_FN_DEG = 26;
+    _MUHARRIR_FN_RAD = 27;
+    _MUHARRIR_FN_FACTORIAL = 28;
+    _MUHARRIR_FN_ISPRIME = 29;
+    _MUHARRIR_FN_PREVPRIME = 30;
+    _MUHARRIR_FN_FIBONACCI = 31;
+    _MUHARRIR_FN_FIB = 32;
+    _MUHARRIR_FN_MIN = 33;
+    _MUHARRIR_FN_MAX = 34;
+    _MUHARRIR_FN_POW = 35;
+    _MUHARRIR_FN_ATAN2 = 36;
+    _MUHARRIR_FN_GCD = 37;
+    _MUHARRIR_FN_LCM = 38;
+    _MUHARRIR_FN_MEAN = 39;
+    _MUHARRIR_FN_AVG = 40;
+    _MUHARRIR_FN_MEDIAN = 41;
+    _MUHARRIR_FN_STDDEV = 42;
+    _MUHARRIR_FN_STDEV = 43;
+    _MUHARRIR_FN_COUNT = 44;
+}
+
+# Their names, each ended by a NUL.
+#must_use
+fn _muharrir_fn_names(): cstring {
+    return "sqrt\0sin\0cos\0tan\0log\0log10\0ln\0log2\0abs\0ceil\0floor\0round\0exp\0asin\0acos\0atan\0sinh\0cosh\0"
+        + "tanh\0asinh\0acosh\0atanh\0trunc\0fract\0sign\0sgn\0deg\0rad\0"
+        + "factorial\0isprime\0prevprime\0fibonacci\0fib\0"
+        + "min\0max\0pow\0atan2\0gcd\0lcm\0mean\0avg\0median\0stddev\0stdev\0";
+}
+
+# The name of function `f`.
+#must_use
+fn _muharrir_fn_name(f): cstring {
+    var p = _muharrir_fn_names();
+    while (f > 0) {
+        p = p + strlen(p) + 1;
+        f = f - 1;
+    }
+    return p;
+}
+
+# The function that the `n` bytes at p name, or -1.
+#must_use
+fn _muharrir_fn_find(p, n): i64 {
+    var f = 0;
+    var q = _muharrir_fn_names();
+    while (f < _MUHARRIR_FN_COUNT) {
+        var len = strlen(q);
+        if (len == n && memeq(p, q, n) == 1) { return f; }
+        q = q + len + 1;
+        f = f + 1;
+    }
+    return -1;
+}
+
+# An expression being read: its bytes, its tokens and its program, each of three words a piece, the next token, the
+# error of form that ended the reading, or 0, and the caller's record.
+struct MuharrirExpr { text; len; tokens: MuharrirBuf; code: MuharrirBuf; at; form; err: *MuharrirError; }
+
+# The tokens' and the program's buffers inside `x`.
+#must_use
+fn _muharrir_expr_tokens(x: *MuharrirExpr): *MuharrirBuf {
+    var p = x;
+    return p + offsetof(MuharrirExpr, tokens);
+}
+
+#must_use
+fn _muharrir_expr_code(x: *MuharrirExpr): *MuharrirBuf {
+    var p = x;
+    return p + offsetof(MuharrirExpr, code);
+}
+
+# ── tokens ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends a record of three words.
+fn _muharrir_expr_put(x: *MuharrirExpr, b: *MuharrirBuf, kind, p, n): i64 {
+    var rec: i64[3];
+    rec[0] = kind;
+    rec[1] = p;
+    rec[2] = n;
+    var e = _muharrir_buf_append(b, &rec, 1, 24);
+    if (e != MUHARRIR_ERR_NONE) { muharrir_error_set(x.err, e, ""); }
+    return e;
+}
+
+# The kind of token `i`, _MUHARRIR_TOK_END past the last.
+#must_use
+fn _muharrir_expr_kind(x: *MuharrirExpr, i): i64 {
+    var b: *MuharrirBuf = _muharrir_expr_tokens(x);
+    if (i >= b.len) { return _MUHARRIR_TOK_END; }
+    return load64(b.ptr + 24 * i);
+}
+
+#must_use
+#pure
+fn _muharrir_is_digit(ch): i64 { return ch >= 48 && ch <= 57; }
+
+#must_use
+#pure
+fn _muharrir_is_word(ch): i64 {
+    return (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || ch == 95 || (ch >= 48 && ch <= 57);
+}
+
+# The token of one byte, or _MUHARRIR_TOK_END.
+#must_use
+#pure
+fn _muharrir_expr_symbol(ch): i64 {
+    match ch {
+        43 => { return _MUHARRIR_TOK_PLUS; }
+        45 => { return _MUHARRIR_TOK_MINUS; }
+        42 => { return _MUHARRIR_TOK_STAR; }
+        47 => { return _MUHARRIR_TOK_SLASH; }
+        37 => { return _MUHARRIR_TOK_PERCENT; }
+        94 => { return _MUHARRIR_TOK_POWER; }
+        40 => { return _MUHARRIR_TOK_LPAREN; }
+        41 => { return _MUHARRIR_TOK_RPAREN; }
+        44 => { return _MUHARRIR_TOK_COMMA; }
+        33 => { return _MUHARRIR_TOK_BANG; }
+        _ => { return _MUHARRIR_TOK_END; }
+    }
+    return _MUHARRIR_TOK_END;
+}
+
+# How many bytes the UTF-8 character at p, of at most `n`, has.
+#must_use
+fn _muharrir_char_len(p, n): i64 {
+    var k = 1;
+    while (k < n && (load8(p + k) & 0xC0) == 0x80) { k = k + 1; }
+    return k;
+}
+
+# Where the number that starts at text[i] ends.
+#must_use
+fn _muharrir_number_end(p, i, n): i64 {
+    while (i < n && (_muharrir_is_digit(load8(p + i)) == 1 || load8(p + i) == 46)) { i = i + 1; }
+    if (i < n && (load8(p + i) == 101 || load8(p + i) == 69)) {
+        i = i + 1;
+        if (i < n && (load8(p + i) == 43 || load8(p + i) == 45)) { i = i + 1; }
+        while (i < n && _muharrir_is_digit(load8(p + i)) == 1) { i = i + 1; }
+    }
+    return i;
+}
+
+# 1 when the `n` bytes at p are digits with at most one point, at least one digit, and perhaps an exponent with a digit:
+# what Rust's parse::<f64> reads, but for a sign and the words for an infinity and a NaN.
+#must_use
+fn _muharrir_is_number(p, n): i64 {
+    var digits = 0;
+    var points = 0;
+    var i = 0;
+    while (i < n && (_muharrir_is_digit(load8(p + i)) == 1 || load8(p + i) == 46)) {
+        if (load8(p + i) == 46) {
+            points = points + 1;
+        } else {
+            digits = digits + 1;
+        }
+        i = i + 1;
+    }
+    if (digits == 0 || points > 1) { return 0; }
+    if (i == n) { return 1; }
+    return _muharrir_number_end(p, i, n) == n && load8(p + i) != 46 && _muharrir_is_digit(load8(p + n - 1)) == 1;
+}
+
+# Reads the text into tokens, and puts in the "*" that is left out.
+fn _muharrir_expr_tokenize(x: *MuharrirExpr): i64 {
+    var p = x.text;
+    var n = x.len;
+    var b: *MuharrirBuf = _muharrir_expr_tokens(x);
+    var i = 0;
+    while (i < n) {
+        var ch = load8(p + i);
+        var start = i;
+        var kind = _muharrir_expr_symbol(ch);
+        if (ch == 32 || ch == 9 || ch == 10 || ch == 13) {
+            i = i + 1;
+            continue;
+        }
+        if (kind != _MUHARRIR_TOK_END) {
+            i = i + 1;
+            if (ch == 42 && i < n && load8(p + i) == 42) {
+                kind = _MUHARRIR_TOK_POWER;
+                i = i + 1;
+            }
+        } elif (_muharrir_is_digit(ch) == 1 || ch == 46) {
+            kind = _MUHARRIR_TOK_NUMBER;
+            i = _muharrir_number_end(p, i, n);
+            if (_muharrir_is_number(p + start, i - start) == 0) {
+                return _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_PARSE, "Invalid number: ", p + start, i - start, "");
+            }
+        } elif (_muharrir_is_word(ch) == 1) {
+            kind = _MUHARRIR_TOK_IDENT;
+            while (i < n && _muharrir_is_word(load8(p + i)) == 1) { i = i + 1; }
+        } else {
+            return _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_PARSE, "Unexpected character: ", p + i,
+              _muharrir_char_len(p + i, n - i), "");
+        }
+        var e = MUHARRIR_ERR_NONE;
+        if (_muharrir_expr_joins(x, b.len, kind) == 1) { e = _muharrir_expr_put(x, b, _MUHARRIR_TOK_STAR, 0, 0); }
+        if (e == MUHARRIR_ERR_NONE) { e = _muharrir_expr_put(x, b, kind, p + start, i - start); }
+        if (e != MUHARRIR_ERR_NONE) { return e; }
+    }
+    return MUHARRIR_ERR_NONE;
+}
+
+# 1 when a "*" is missing between the last of the `n` tokens and one of `kind`.
+#must_use
+fn _muharrir_expr_joins(x: *MuharrirExpr, n, kind): i64 {
+    if (n == 0) { return 0; }
+    var last = _muharrir_expr_kind(x, n - 1);
+    var opens = kind == _MUHARRIR_TOK_LPAREN || kind == _MUHARRIR_TOK_IDENT;
+    if (last == _MUHARRIR_TOK_NUMBER) { return opens; }
+    if (last == _MUHARRIR_TOK_RPAREN) { return opens || kind == _MUHARRIR_TOK_NUMBER; }
+    if (last != _MUHARRIR_TOK_PERCENT || n < 2) { return 0; }
+    var before = _muharrir_expr_kind(x, n - 2);
+    return opens && (before == _MUHARRIR_TOK_NUMBER || before == _MUHARRIR_TOK_RPAREN);
+}
+
+# ── the program ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes the caller's error `code` with the text a, the `n` bytes at p and then z. Returns `code`.
+fn _muharrir_expr_fail(x: *MuharrirExpr, code, a: cstring, p, n, z: cstring): i64 {
+    var err: *MuharrirError = x.err;
+    if (err == 0) { return code; }
+    _muharrir_error_bytes(err, code, a, strlen(a));
+    var m: *MuharrirBuf = _muharrir_error_msg(err);
+    if ((_muharrir_buf_append(m, p, n, 1) | _muharrir_buf_cstr(m, z)) != MUHARRIR_ERR_NONE) { m.len = 0; }
+    return code;
+}
+
+# Appends one step to the program.
+fn _muharrir_expr_emit(x: *MuharrirExpr, op, a, b): i64 {
+    return _muharrir_expr_put(x, _muharrir_expr_code(x), op, a, b);
+}
+
+fn _muharrir_expr_deep(x: *MuharrirExpr, depth): i64 {
+    if (depth < _MUHARRIR_EXPR_DEPTH) { return MUHARRIR_ERR_NONE; }
+    return _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_PARSE, "Expression too deeply nested", 0, 0, "");
+}
+
+# Each of these reads its part of the grammar from x.at on, appends its steps, and returns a code.
+
+fn _muharrir_parse_expr(x: *MuharrirExpr, depth): i64 {
+    var e = _muharrir_expr_deep(x, depth);
+    if (e == MUHARRIR_ERR_NONE) { e = _muharrir_parse_term(x, depth); }
+    while (e == MUHARRIR_ERR_NONE) {
+        var kind = _muharrir_expr_kind(x, x.at);
+        if (kind != _MUHARRIR_TOK_PLUS && kind != _MUHARRIR_TOK_MINUS) { return e; }
+        x.at = x.at + 1;
+        e = _muharrir_parse_term(x, depth);
+        var op = _MUHARRIR_OP_ADD;
+        if (kind == _MUHARRIR_TOK_MINUS) { op = _MUHARRIR_OP_SUB; }
+        if (e == MUHARRIR_ERR_NONE) { e = _muharrir_expr_emit(x, op, 0, 0); }
+    }
+    return e;
+}
+
+fn _muharrir_parse_term(x: *MuharrirExpr, depth): i64 {
+    var e = _muharrir_parse_power(x, depth);
+    while (e == MUHARRIR_ERR_NONE) {
+        var kind = _muharrir_expr_kind(x, x.at);
+        var op = _MUHARRIR_OP_MUL;
+        if (kind == _MUHARRIR_TOK_SLASH) {
+            op = _MUHARRIR_OP_DIV;
+        } elif (kind == _MUHARRIR_TOK_PERCENT) {
+            op = _MUHARRIR_OP_REM;
+            var next = _muharrir_expr_kind(x, x.at + 1);
+            if (next <= _MUHARRIR_TOK_COMMA || next == _MUHARRIR_TOK_PLUS || next == _MUHARRIR_TOK_MINUS
+              || next == _MUHARRIR_TOK_END) {
+                op = _MUHARRIR_OP_PERCENT;
+            }
+        } elif (kind != _MUHARRIR_TOK_STAR) {
+            return e;
+        }
+        x.at = x.at + 1;
+        if (op != _MUHARRIR_OP_PERCENT) { e = _muharrir_parse_power(x, depth); }
+        if (e == MUHARRIR_ERR_NONE) { e = _muharrir_expr_emit(x, op, 0, 0); }
+    }
+    return e;
+}
+
+# The operands of a chain of "^" are read one after another, and their steps follow, last first.
+fn _muharrir_parse_power(x: *MuharrirExpr, depth): i64 {
+    var e = _muharrir_parse_unary(x, depth);
+    var powers = 0;
+    while (e == MUHARRIR_ERR_NONE) {
+        var kind = _muharrir_expr_kind(x, x.at);
+        if (kind == _MUHARRIR_TOK_BANG) {
+            x.at = x.at + 1;
+            e = _muharrir_expr_emit(x, _MUHARRIR_OP_FACTORIAL, 0, 0);
+        } elif (kind == _MUHARRIR_TOK_POWER) {
+            x.at = x.at + 1;
+            powers = powers + 1;
+            e = _muharrir_parse_unary(x, depth);
+        } else {
+            break;
+        }
+    }
+    while (e == MUHARRIR_ERR_NONE && powers > 0) {
+        e = _muharrir_expr_emit(x, _MUHARRIR_OP_POW, 0, 0);
+        powers = powers - 1;
+    }
+    return e;
+}
+
+fn _muharrir_parse_unary(x: *MuharrirExpr, depth): i64 {
+    var minus = 0;
+    var kind = _muharrir_expr_kind(x, x.at);
+    while (kind == _MUHARRIR_TOK_PLUS || kind == _MUHARRIR_TOK_MINUS) {
+        if (kind == _MUHARRIR_TOK_MINUS) { minus = 1 - minus; }
+        x.at = x.at + 1;
+        kind = _muharrir_expr_kind(x, x.at);
+    }
+    var e = _muharrir_parse_primary(x, depth);
+    if (e == MUHARRIR_ERR_NONE && minus == 1) { e = _muharrir_expr_emit(x, _MUHARRIR_OP_NEG, 0, 0); }
+    return e;
+}
+
+fn _muharrir_parse_primary(x: *MuharrirExpr, depth): i64 {
+    var b: *MuharrirBuf = _muharrir_expr_tokens(x);
+    var kind = _muharrir_expr_kind(x, x.at);
+    if (kind == _MUHARRIR_TOK_END) { return _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_INVALID, "", 0, 0, ""); }
+    var p = load64(b.ptr + 24 * x.at + 8);
+    var n = load64(b.ptr + 24 * x.at + 16);
+    if (kind < _MUHARRIR_TOK_PLUS) {
+        var names = "Star\0Slash\0Percent\0Power\0RParen\0Comma\0Bang\0";
+        while (kind > 0) {
+            names = names + strlen(names) + 1;
+            kind = kind - 1;
+        }
+        return _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_PARSE, "Unexpected token: ", names, strlen(names), "");
+    }
+    x.at = x.at + 1;
+    if (kind == _MUHARRIR_TOK_NUMBER) { return _muharrir_expr_emit(x, _MUHARRIR_OP_NUMBER, p, n); }
+    if (kind == _MUHARRIR_TOK_LPAREN) {
+        var e = _muharrir_parse_expr(x, depth + 1);
+        if (e != MUHARRIR_ERR_NONE) { return e; }
+        return _muharrir_parse_close(x);
+    }
+    if (_muharrir_expr_kind(x, x.at) == _MUHARRIR_TOK_LPAREN) { return _muharrir_parse_call(x, depth, p, n); }
+    if ((n == 2 && (memeq(p, "pi", 2) == 1 || memeq(p, "PI", 2) == 1))) {
+        return _muharrir_expr_emit(x, _MUHARRIR_OP_PI, 0, 0);
+    }
+    if (n == 1 && (load8(p) == 101 || load8(p) == 69)) { return _muharrir_expr_emit(x, _MUHARRIR_OP_E, 0, 0); }
+    if (n == 3 && (memeq(p, "tau", 3) == 1 || memeq(p, "TAU", 3) == 1)) {
+        return _muharrir_expr_emit(x, _MUHARRIR_OP_TAU, 0, 0);
+    }
+    return _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_UNKNOWN_VARIABLE, "", p, n, "");
+}
+
+fn _muharrir_parse_close(x: *MuharrirExpr): i64 {
+    if (_muharrir_expr_kind(x, x.at) != _MUHARRIR_TOK_RPAREN) {
+        return _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_PARSE, "Missing closing parenthesis", 0, 0, "");
+    }
+    x.at = x.at + 1;
+    return MUHARRIR_ERR_NONE;
+}
+
+# A call of the function that the `n` bytes at p name, from its "(" on.
+fn _muharrir_parse_call(x: *MuharrirExpr, depth, p, n): i64 {
+    x.at = x.at + 1;
+    var args = 0;
+    var e = MUHARRIR_ERR_NONE;
+    if (_muharrir_expr_kind(x, x.at) != _MUHARRIR_TOK_RPAREN && _muharrir_expr_kind(x, x.at) != _MUHARRIR_TOK_END) {
+        e = _muharrir_parse_expr(x, depth + 1);
+        args = 1;
+        while (e == MUHARRIR_ERR_NONE && _muharrir_expr_kind(x, x.at) == _MUHARRIR_TOK_COMMA) {
+            x.at = x.at + 1;
+            e = _muharrir_parse_expr(x, depth + 1);
+            args = args + 1;
+        }
+    }
+    if (e == MUHARRIR_ERR_NONE) { e = _muharrir_parse_close(x); }
+    if (e != MUHARRIR_ERR_NONE) { return e; }
+    var f = _muharrir_fn_find(p, n);
+    if (f < 0) { return _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, "", p, n, ""); }
+    if (f > _MUHARRIR_FN_LCM) {
+        if (args == 0) {
+            return _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_PARSE, "Function ", p, n, " requires at least 1 argument");
+        }
+    } elif (f <= _MUHARRIR_FN_FIB) {
+        if (args != 1) { return _muharrir_expr_arity(x, p, n, " expects 1 argument, got ", args); }
+    } elif (args != 2) {
+        return _muharrir_expr_arity(x, p, n, " expects 2 arguments, got ", args);
+    }
+    return _muharrir_expr_emit(x, _MUHARRIR_OP_CALL, f, args);
+}
+
+fn _muharrir_expr_arity(x: *MuharrirExpr, p, n, says: cstring, args): i64 {
+    _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_PARSE, "Function ", p, n, says);
+    if (x.err != 0) {
+        var m: *MuharrirBuf = _muharrir_error_msg(x.err);
+        if (_muharrir_buf_int(m, args) != MUHARRIR_ERR_NONE) { m.len = 0; }
+    }
+    return MUHARRIR_ERR_EVAL_PARSE;
+}
+
+# ── running it ──────────────────────────────────────────────────────────────────────────────────────────────────────
+# A step that has no value makes the caller's error and leaves its code in c.code, as a step that needs more bits does.
+
+# Fails function f with "Math error: <its name> produced <what>". Returns 0.
+fn _muharrir_call_fail(x: *MuharrirExpr, c: *MuharrirReal, f, says: cstring): i64 {
+    if (c.code != 0) { return 0; }
+    var name = _muharrir_fn_name(f);
+    c.code = _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_MATH, name, says, strlen(says), "");
+    return 0;
+}
+fn _muharrir_undefined(x, c, f): i64 { return _muharrir_call_fail(x, c, f, " produced undefined result (NaN)"); }
+fn _muharrir_infinite(x, c, f): i64 { return _muharrir_call_fail(x, c, f, " produced infinite result"); }
+
+# Fails with "Math error: <says>". Returns 0.
+fn _muharrir_math_fail(x: *MuharrirExpr, c: *MuharrirReal, says: cstring): i64 {
+    if (c.code != 0) { return 0; }
+    c.code = _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_MATH, says, 0, 0, "");
+    return 0;
+}
+
+# Fails with a value that is no finite number, by its bits; to abaco that is no failure, so an error of form that comes
+# later keeps its text. Returns 0.
+fn _muharrir_not_finite(x: *MuharrirExpr, c: *MuharrirReal, bits): i64 {
+    if (c.code != 0) { return 0; }
+    if (x.form != 0) {
+        c.code = MUHARRIR_ERR_EXPR_NOT_FINITE;
+        return 0;
+    }
+    c.code = _muharrir_expr_fail(x, MUHARRIR_ERR_EXPR_NOT_FINITE, "", 0, 0, "");
+    var err: *MuharrirError = x.err;
+    if (err != 0) {
+        var v: f64 = bits;
+        err.value = v;
+    }
+    return 0;
+}
+
+# a/b.
+fn _muharrir_divide(x: *MuharrirExpr, c: *MuharrirReal, a, b): *MuharrirNum {
+    if (_mhr_sign(c, b) == 0) {
+        if (c.code == 0) { c.code = _muharrir_expr_fail(x, MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO, "", 0, 0, ""); }
+        return 0;
+    }
+    return _mhr_div(c, a, b);
+}
+
+# What is left of a over b, with a's sign: a − b·trunc(a/b).
+fn _muharrir_remainder(x: *MuharrirExpr, c: *MuharrirReal, a, b): *MuharrirNum {
+    var q = _mhr_trunc(c, _muharrir_divide(x, c, a, b));
+    return _mhr_sub(c, a, _mhr_mul(c, b, q));
+}
+
+# a^b, as IEEE 754's pow defines it: 1 for b = 0 whatever a is, and nothing for a negative a unless b is an integer.
+# `f` is the function's number, or -1 for the operator, whose failures are not a function's.
+fn _muharrir_power(x: *MuharrirExpr, c: *MuharrirReal, a: *MuharrirNum, b: *MuharrirNum, f): *MuharrirNum {
+    if (a == 0 || b == 0) { return 0; }
+    if (_mhr_zero(b) == 1 || _mhr_one(a) == 1) { return _mhr_int(c, 1); }
+    var sign = _mhr_sign(c, a);
+    if (c.code != 0) { return 0; }
+    if (sign == 0) {
+        var side = _mhr_sign(c, b);
+        if (c.code != 0) { return 0; }
+        if (side > 0) { return _mhr_int(c, 0); }
+        if (side == 0) { return _mhr_int(c, 1); }
+        if (f >= 0) { return _muharrir_infinite(x, c, f); }
+        return _muharrir_not_finite(x, c, 0x7FF0000000000000);
+    }
+    var whole: *MuharrirNum = 0;
+    if (b.ball == 0) {
+        if (_mhr_whole(b) == 1) { whole = b; }
+    } elif (sign < 0) {
+        whole = _mhr_integer(c, b);
+        if (c.code != 0) { return 0; }
+    }
+    if (sign < 0 && whole == 0) {
+        if (f >= 0) { return _muharrir_undefined(x, c, f); }
+        return _muharrir_not_finite(x, c, 0x7FF8000000000000);
+    }
+    if (whole != 0 && a.ball == 0) {
+        if (_mhr_top(whole) <= 60) {
+            var k = load64(whole.n + 8);
+            if (load64(whole.n) > 1) { k = k | (load64(whole.n + 16) << 28); }
+            if (load64(whole.n) > 2) { k = k | (load64(whole.n + 24) << 56); }
+            var r = _mhr_power(c, a, k << whole.e);
+            if (c.code != 0) { return _muharrir_power_far(c, whole); }
+            if (r != 0 && whole.s < 0) { return _mhr_div(c, _mhr_int(c, 1), r); }
+            if (r != 0) { return r; }
+        }
+    }
+    if (whole == 0 && b.d == 0 && b.e == -1 && b.ball == 0) {
+        if (_mhr_one(_mhr_scale(c, b, 1)) == 1) { return _mhr_sqrt(c, a); }
+    }
+    # |a|^b = e^(b·ln |a|), negative for a negative a and an odd b.
+    var r = _mhr_exp(c, _mhr_mul(c, b, _mhr_ln(c, _mhr_abs(c, a))));
+    if (sign < 0 && whole.e == 0 && whole.s != 0) {
+        c.huge = 0 - c.huge;
+        return _mhr_neg(c, r);
+    }
+    return r;
+}
+
+# a^(-k) for an a^k past 2^(2^40): next to nothing. Any other failure stands.
+fn _muharrir_power_far(c: *MuharrirReal, whole: *MuharrirNum): *MuharrirNum {
+    if (c.code != _MHR_HUGE || whole.s > 0) { return 0; }
+    c.code = 0;
+    return _mhr_speck(c);
+}
+
+# n!, from an integer 0 to 170, exactly.
+fn _muharrir_factorial(x: *MuharrirExpr, c: *MuharrirReal, a): *MuharrirNum {
+    var v: *MuharrirNum = _muharrir_small(c, a, 170);
+    if (v == 0) { return _muharrir_math_fail(x, c, "factorial requires integer 0..=170"); }
+    var n = _mhr_word(v);
+    var r = _mhr_nat_of(c, 1);
+    var k = 2;
+    while (k <= n) {
+        r = _mhr_nat_muladd(c, r, k, 0);
+        k = k + 1;
+    }
+    return _mhr_rat(c, 1, r, 0, 0);
+}
+
+# a as an integer from 0 to `most`, or 0 when it is not one or `c.code` is set.
+fn _muharrir_small(c: *MuharrirReal, a, most): *MuharrirNum {
+    var v: *MuharrirNum = _mhr_integer(c, a);
+    if (v == 0) { return 0; }
+    if (v.s < 0 || _mhr_cmp(c, v, _mhr_int(c, most)) > 0) { return 0; }
+    return v;
+}
+
+# Fibonacci number a, F(0) = 0 and F(1) = 1, from an integer 0 to 93, exactly.
+fn _muharrir_fibonacci(x: *MuharrirExpr, c: *MuharrirReal, a): *MuharrirNum {
+    var v: *MuharrirNum = _muharrir_small(c, a, 93);
+    if (v == 0) { return _muharrir_math_fail(x, c, "fibonacci requires integer 0..=93"); }
+    var n = _mhr_word(v);
+    var p = _mhr_nat_of(c, 0);
+    var q = _mhr_nat_of(c, 1);
+    while (n > 0) {
+        var t = _mhr_nat_add(c, p, q);
+        p = q;
+        q = t;
+        n = n - 1;
+    }
+    return _mhr_rat(c, 1, p, 0, 0);
+}
+
+# The value of the integer v ≥ 0 as a natural.
+fn _muharrir_natural(c: *MuharrirReal, v: *MuharrirNum): i64 { return _mhr_nat_shl(c, v.n, v.e); }
+
+# 1 when the natural n is prime, for an n below _muharrir_prime_limit: the strong test to the first 13 primes as bases,
+# which no composite below 3317044064679887385961981 passes (J. Sorenson and J. Webster, Math. Comp. 86, 2017).
+fn _muharrir_is_prime(c: *MuharrirReal, n): i64 {
+    var one = _mhr_nat_of(c, 1);
+    if (n == 0 || one == 0) { return 0; }
+    if (_mhr_nat_cmp(n, one) <= 0) { return 0; }
+    var bases = "\x02\x03\x05\x07\x0b\x0d\x11\x13\x17\x1d\x1f\x25\x29";
+    var k = 0;
+    var rem = 0;
+    while (k < 13) {
+        var p = _mhr_nat_of(c, load8(bases + k));
+        if (p == 0) { return 0; }
+        if (_mhr_nat_cmp(n, p) == 0) { return 1; }
+        var q = _mhr_nat_div(c, n, p, &rem);
+        if (q == 0) { return 0; }
+        if (load64(rem) == 0) { return 0; }
+        k = k + 1;
+    }
+    var less = _mhr_nat_sub(c, n, one);
+    if (less == 0) { return 0; }
+    var twos = _mhr_nat_zeros(less);
+    var odd = _mhr_nat_shr(c, less, twos);
+    k = 0;
+    while (k < 13) {
+        var y = _muharrir_power_mod(c, _mhr_nat_of(c, load8(bases + k)), odd, n);
+        if (y == 0) { return 0; }
+        var passes = _mhr_nat_cmp(y, one) == 0;
+        var j = 0;
+        while (j < twos && passes == 0) {
+            if (_mhr_nat_cmp(y, less) == 0) { passes = 1; }
+            y = _muharrir_product_mod(c, y, y, n);
+            if (y == 0) { return 0; }
+            j = j + 1;
+        }
+        if (passes == 0) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+# a·b modulo n.
+fn _muharrir_product_mod(c: *MuharrirReal, a, b, n): i64 {
+    var rem = 0;
+    if (_mhr_nat_div(c, _mhr_nat_mul(c, a, b), n, &rem) == 0) { return 0; }
+    return rem;
+}
+
+# a^k modulo n, for a natural k > 0.
+fn _muharrir_power_mod(c: *MuharrirReal, a, k, n): i64 {
+    if (k == 0) { return 0; }
+    var i = _mhr_nat_bits(k) - 1;
+    var r = a;
+    while (i > 0 && r != 0) {
+        i = i - 1;
+        r = _muharrir_product_mod(c, r, r, n);
+        if (((load64(k + 8 + 8 * (i / _MHR_W)) >> (i % _MHR_W)) & 1) == 1 && r != 0) {
+            r = _muharrir_product_mod(c, r, a, n);
+        }
+    }
+    return r;
+}
+
+# The natural that _muharrir_is_prime answers below.
+fn _muharrir_prime_limit(c: *MuharrirReal): i64 {
+    var v: *MuharrirNum = _mhr_decimal(c, "3317044064679887385961981", 25);
+    if (v == 0) { return 0; }
+    return _muharrir_natural(c, v);
+}
+
+# 1 or 0 as a is a prime or not; a number below zero or between integers is none.
+fn _muharrir_isprime(x: *MuharrirExpr, c: *MuharrirReal, a): *MuharrirNum {
+    var v: *MuharrirNum = _mhr_integer(c, a);
+    if (c.code != 0) { return 0; }
+    if (v == 0) { return _mhr_int(c, 0); }
+    if (v.s <= 0) { return _mhr_int(c, 0); }
+    if (v.e > 0) { return _mhr_int(c, v.e == 1 && _mhr_nat_is_one(v.n) == 1); }          # even: only 2 is prime
+    var limit = _muharrir_prime_limit(c);
+    if (limit == 0) { return 0; }
+    if (_mhr_nat_cmp(v.n, limit) >= 0) {
+        return _muharrir_math_fail(x, c, "isprime requires an integer below 3317044064679887385961981");
+    }
+    return _mhr_int(c, _muharrir_is_prime(c, v.n));
+}
+
+# The largest prime below a.
+fn _muharrir_prevprime(x: *MuharrirExpr, c: *MuharrirReal, a): *MuharrirNum {
+    var v: *MuharrirNum = _mhr_integer(c, a);
+    if (c.code != 0) { return 0; }
+    var below = v == 0;
+    if (below == 0) { below = v.s < 0; }
+    if (below) { return _muharrir_math_fail(x, c, "prevprime requires positive integer"); }
+    if (_mhr_cmp(c, v, _mhr_int(c, 2)) <= 0) { return _muharrir_math_fail(x, c, "no prime less than 2"); }
+    var limit = _muharrir_prime_limit(c);
+    if (limit == 0) { return 0; }
+    if (_mhr_top(v) > 90) { limit = 0; }
+    var n = 0;
+    if (limit != 0) {
+        n = _muharrir_natural(c, v);
+        if (n == 0) { return 0; }
+        if (_mhr_nat_cmp(n, limit) > 0) { limit = 0; }
+    }
+    if (limit == 0) {
+        return _muharrir_math_fail(x, c, "prevprime requires an integer below 3317044064679887385961981");
+    }
+    var one = _mhr_nat_of(c, 1);
+    loop {
+        n = _mhr_nat_sub(c, n, one);
+        if (n == 0 || c.code != 0) { return 0; }
+        if (_muharrir_is_prime(c, n) == 1) { return _mhr_rat(c, 1, n, 0, 0); }
+    }
+    return 0;
+}
+
+# The greatest common divisor of two integers or, with `least`, their least common multiple; neither is negative.
+fn _muharrir_gcd(x: *MuharrirExpr, c: *MuharrirReal, a, b, least): *MuharrirNum {
+    var p: *MuharrirNum = _mhr_integer(c, a);
+    var q: *MuharrirNum = _mhr_integer(c, b);
+    if (c.code != 0) { return 0; }
+    if (p == 0 || q == 0) {
+        if (least == 1) { return _muharrir_math_fail(x, c, "lcm requires integers"); }
+        return _muharrir_math_fail(x, c, "gcd requires integers");
+    }
+    if (p.s == 0 || q.s == 0) {
+        if (least == 1) { return _mhr_int(c, 0); }
+        if (p.s == 0) { return _mhr_abs(c, q); }
+        return _mhr_abs(c, p);
+    }
+    var twos = p.e;
+    if (q.e < twos) { twos = q.e; }
+    var g = _mhr_rat(c, 1, _mhr_nat_gcd(c, p.n, q.n), 0, twos);
+    if (least == 0) { return g; }
+    return _mhr_abs(c, _mhr_mul(c, _mhr_div(c, p, g), q));
+}
+
+# ── functions of several numbers ────────────────────────────────────────────────────────────────────────────────────
+# `args` is where the first number's address is, and `n` how many there are.
+
+# Order statistics j to k, 0 ≤ j ≤ k < n, averaged: the numbers' lower ends put in order bound the answer from below,
+# and their upper ends from above, whichever way two balls that overlap compare.
+fn _muharrir_order(c: *MuharrirReal, args, n, j, k): *MuharrirNum {
+    var lo = _mhr_words(c, n);
+    var hi = _mhr_words(c, n);
+    if (lo == 0 || hi == 0) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var a, b = _mhr_ends(c, load64(args + 8 * i));
+        if (c.code != 0) { return 0; }
+        _muharrir_insert(c, lo, i, a);
+        _muharrir_insert(c, hi, i, b);
+        i = i + 1;
+    }
+    if (c.code != 0) { return 0; }
+    var x = load64(lo + 8 * j);
+    var y = load64(hi + 8 * j);
+    if (k != j) {
+        var top = c.top;                          # the means of the ends are ends too, and no numbers met
+        var low = c.low;
+        x = _mhr_scale(c, _mhr_add(c, x, load64(lo + 8 * k)), -1);
+        y = _mhr_scale(c, _mhr_add(c, y, load64(hi + 8 * k)), -1);
+        c.top = top;
+        c.low = low;
+    }
+    if (x == y) { return x; }
+    if (_mhr_cmp(c, x, y) == 0) { return _mhr_seen(c, x); }
+    return _mhr_hull(c, x, y);
+}
+
+# Puts the rational v in its place among the `n` in order at `list`.
+fn _muharrir_insert(c: *MuharrirReal, list, n, v): i64 {
+    while (n > 0) {
+        if (_mhr_cmp(c, load64(list + 8 * (n - 1)), v) <= 0) { break; }
+        store64(list + 8 * n, load64(list + 8 * (n - 1)));
+        n = n - 1;
+    }
+    store64(list + 8 * n, v);
+    return 0;
+}
+
+# The mean.
+fn _muharrir_mean(c: *MuharrirReal, args, n): *MuharrirNum {
+    var sum = _mhr_int(c, 0);
+    var i = 0;
+    while (i < n) {
+        sum = _mhr_add(c, sum, load64(args + 8 * i));
+        i = i + 1;
+    }
+    return _mhr_div(c, sum, _mhr_int(c, n));
+}
+
+# The population standard deviation, √(Σ(x − mean)²/n).
+fn _muharrir_stddev(c: *MuharrirReal, args, n): *MuharrirNum {
+    var mean = _muharrir_mean(c, args, n);
+    var sum = _mhr_int(c, 0);
+    var i = 0;
+    while (i < n) {
+        var d = _mhr_sub(c, load64(args + 8 * i), mean);
+        sum = _mhr_add(c, sum, _mhr_mul(c, d, d));
+        i = i + 1;
+    }
+    var v = _mhr_div(c, sum, _mhr_int(c, n));
+    if (_mhr_sign(c, v) <= 0) { return _mhr_int(c, 0); }
+    return _mhr_sqrt(c, v);
+}
+
+# The angle of the point (b, a), from −π to π: C's atan2, with zero's sign taken for +.
+fn _muharrir_atan2(c: *MuharrirReal, a, b): *MuharrirNum {
+    var up = _mhr_sign(c, a);
+    var right = _mhr_sign(c, b);
+    if (c.code != 0) { return 0; }
+    var pi = _mhr_pi(c);
+    if (right == 0) {
+        if (up == 0) { return _mhr_int(c, 0); }
+        return _mhr_scale(c, _mhr_mul(c, _mhr_int(c, up), pi), -1);
+    }
+    var r = _mhr_int(c, 0);
+    if (up != 0) { r = _mhr_atan(c, _mhr_div(c, a, b)); }
+    if (right > 0) { return r; }
+    if (up < 0) { return _mhr_sub(c, r, pi); }
+    return _mhr_add(c, r, pi);
+}
+
+# ── calls ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Function f of the `n` numbers whose addresses are at `args`. An argument outside f's domain is an error with abaco's
+# text.
+fn _muharrir_call(x: *MuharrirExpr, c: *MuharrirReal, f, args, n): *MuharrirNum {
+    var a = load64(args);
+    if (f >= _MUHARRIR_FN_MIN) { return _muharrir_call_many(x, c, f, args, n); }
+    match f {
+        _MUHARRIR_FN_SIN => { return _mhr_sin(c, a, 0); }
+        _MUHARRIR_FN_COS => { return _mhr_sin(c, a, 1); }
+        _MUHARRIR_FN_TAN => { return _muharrir_tan(x, c, a); }
+        _MUHARRIR_FN_ABS => { return _mhr_abs(c, a); }
+        _MUHARRIR_FN_CEIL => { return _mhr_neg(c, _mhr_floor(c, _mhr_neg(c, a))); }
+        _MUHARRIR_FN_FLOOR => { return _mhr_floor(c, a); }
+        _MUHARRIR_FN_ROUND => { return _muharrir_round(c, a); }
+        _MUHARRIR_FN_EXP => { return _mhr_exp(c, a); }
+        _MUHARRIR_FN_ATAN => { return _mhr_atan(c, a); }
+        _MUHARRIR_FN_SINH => { return _mhr_sinh(c, a, 0); }
+        _MUHARRIR_FN_COSH => { return _mhr_sinh(c, a, 1); }
+        _MUHARRIR_FN_TANH => { return _mhr_tanh(c, a); }
+        _MUHARRIR_FN_ASINH => { return _mhr_asinh(c, a); }
+        _MUHARRIR_FN_TRUNC => { return _mhr_trunc(c, a); }
+        _MUHARRIR_FN_FRACT => { return _mhr_sub(c, a, _mhr_trunc(c, a)); }
+        _MUHARRIR_FN_SIGN => { return _mhr_int(c, _mhr_sign(c, a)); }
+        _MUHARRIR_FN_SGN => { return _mhr_int(c, _mhr_sign(c, a)); }
+        _MUHARRIR_FN_DEG => { return _mhr_div(c, _mhr_mul(c, a, _mhr_int(c, 180)), _mhr_pi(c)); }
+        _MUHARRIR_FN_RAD => { return _mhr_div(c, _mhr_mul(c, a, _mhr_pi(c)), _mhr_int(c, 180)); }
+        _MUHARRIR_FN_FACTORIAL => { return _muharrir_factorial(x, c, a); }
+        _MUHARRIR_FN_ISPRIME => { return _muharrir_isprime(x, c, a); }
+        _MUHARRIR_FN_PREVPRIME => { return _muharrir_prevprime(x, c, a); }
+        _MUHARRIR_FN_FIBONACCI => { return _muharrir_fibonacci(x, c, a); }
+        _MUHARRIR_FN_FIB => { return _muharrir_fibonacci(x, c, a); }
+        _ => { return _muharrir_call_bounded(x, c, f, a); }
+    }
+    return 0;
+}
+
+# Function f, one that is defined on part of the line only.
+fn _muharrir_call_bounded(x: *MuharrirExpr, c: *MuharrirReal, f, a): *MuharrirNum {
+    var one = _mhr_int(c, 1);
+    if (f == _MUHARRIR_FN_ACOSH) {
+        var over = _mhr_cmp(c, a, one);
+        if (c.code != 0) { return 0; }
+        if (over < 0) { return _muharrir_undefined(x, c, f); }
+        if (over == 0) { return _mhr_int(c, 0); }
+        return _mhr_acosh(c, a);
+    }
+    var sign = _mhr_sign(c, a);
+    if (c.code != 0) { return 0; }
+    if (f == _MUHARRIR_FN_ASIN || f == _MUHARRIR_FN_ACOS || f == _MUHARRIR_FN_ATANH) {
+        var side = _mhr_cmp(c, _mhr_abs(c, a), one);
+        if (c.code != 0) { return 0; }
+        if (side > 0) { return _muharrir_undefined(x, c, f); }
+        if (side < 0) {
+            if (f == _MUHARRIR_FN_ASIN) { return _mhr_asin(c, a); }
+            if (f == _MUHARRIR_FN_ACOS) { return _mhr_acos(c, a); }
+            return _mhr_atanh(c, a);
+        }
+        if (f == _MUHARRIR_FN_ATANH) { return _muharrir_infinite(x, c, f); }
+        if (f == _MUHARRIR_FN_ASIN) { return _mhr_scale(c, _mhr_mul(c, _mhr_int(c, sign), _mhr_pi(c)), -1); }
+        if (sign > 0) { return _mhr_int(c, 0); }
+        return _mhr_pi(c);
+    }
+    if (sign < 0) { return _muharrir_undefined(x, c, f); }
+    if (f == _MUHARRIR_FN_SQRT) {
+        if (sign == 0) { return _mhr_int(c, 0); }
+        return _mhr_sqrt(c, a);
+    }
+    if (sign == 0) { return _muharrir_infinite(x, c, f); }
+    if (f == _MUHARRIR_FN_LN) { return _mhr_ln(c, a); }
+    if (f == _MUHARRIR_FN_LOG2) { return _mhr_log2(c, a); }
+    return _mhr_log10(c, a);
+}
+
+# tan a, which has no value where the cosine is 0.
+fn _muharrir_tan(x: *MuharrirExpr, c: *MuharrirReal, a): *MuharrirNum {
+    var cos = _mhr_sin(c, a, 1);
+    var sign = _mhr_sign(c, cos);
+    if (c.code != 0) { return 0; }
+    if (sign == 0) { return _muharrir_infinite(x, c, _MUHARRIR_FN_TAN); }
+    return _mhr_div(c, _mhr_sin(c, a, 0), cos);
+}
+
+# The nearest integer to a, from a half away from zero.
+fn _muharrir_round(c: *MuharrirReal, a): *MuharrirNum {
+    var sign = _mhr_sign(c, a);
+    var half = _mhr_scale(c, _mhr_int(c, 1), -1);
+    if (sign < 0) { return _mhr_neg(c, _mhr_floor(c, _mhr_add(c, _mhr_neg(c, a), half))); }
+    return _mhr_floor(c, _mhr_add(c, a, half));
+}
+
+# Function f of two numbers or more.
+fn _muharrir_call_many(x: *MuharrirExpr, c: *MuharrirReal, f, args, n): *MuharrirNum {
+    var a = load64(args);
+    var b = 0;
+    if (n > 1) { b = load64(args + 8); }
+    match f {
+        _MUHARRIR_FN_MIN => { return _muharrir_order(c, args, 2, 0, 0); }
+        _MUHARRIR_FN_MAX => { return _muharrir_order(c, args, 2, 1, 1); }
+        _MUHARRIR_FN_POW => { return _muharrir_power(x, c, a, b, f); }
+        _MUHARRIR_FN_ATAN2 => { return _muharrir_atan2(c, a, b); }
+        _MUHARRIR_FN_GCD => { return _muharrir_gcd(x, c, a, b, 0); }
+        _MUHARRIR_FN_LCM => { return _muharrir_gcd(x, c, a, b, 1); }
+        _MUHARRIR_FN_MEAN => { return _muharrir_mean(c, args, n); }
+        _MUHARRIR_FN_AVG => { return _muharrir_mean(c, args, n); }
+        _MUHARRIR_FN_MEDIAN => { return _muharrir_order(c, args, n, (n - 1) / 2, n / 2); }
+        _ => { return _muharrir_stddev(c, args, n); }
+    }
+    return 0;
+}
+
+# One step of the program: `top` is just past the stack's last number. Returns the new number, which goes where the
+# step's first operand was.
+fn _muharrir_step(x: *MuharrirExpr, c: *MuharrirReal, op, p, n, top): *MuharrirNum {
+    if (op == _MUHARRIR_OP_NUMBER) { return _mhr_decimal(c, p, n); }
+    if (op == _MUHARRIR_OP_PI) { return _mhr_pi(c); }
+    if (op == _MUHARRIR_OP_TAU) { return _mhr_scale(c, _mhr_pi(c), 1); }
+    if (op == _MUHARRIR_OP_E) { return _mhr_exp(c, _mhr_int(c, 1)); }
+    if (op == _MUHARRIR_OP_CALL) { return _muharrir_call(x, c, p, top - 8 * n, n); }
+    var b = load64(top - 8);
+    if (op == _MUHARRIR_OP_NEG) { return _mhr_neg(c, b); }
+    if (op == _MUHARRIR_OP_PERCENT) { return _mhr_div(c, b, _mhr_int(c, 100)); }
+    if (op == _MUHARRIR_OP_FACTORIAL) { return _muharrir_factorial(x, c, b); }
+    var a = load64(top - 16);
+    match op {
+        _MUHARRIR_OP_ADD => { return _mhr_add(c, a, b); }
+        _MUHARRIR_OP_SUB => { return _mhr_sub(c, a, b); }
+        _MUHARRIR_OP_MUL => { return _mhr_mul(c, a, b); }
+        _MUHARRIR_OP_DIV => { return _muharrir_divide(x, c, a, b); }
+        _MUHARRIR_OP_REM => { return _muharrir_remainder(x, c, a, b); }
+        _ => { return _muharrir_power(x, c, a, b, -1); }
+    }
+    return 0;
+}
+
+# How many numbers a step takes from the stack.
+#must_use
+#pure
+fn _muharrir_takes(op, n): i64 {
+    if (op <= _MUHARRIR_OP_TAU) { return 0; }
+    if (op == _MUHARRIR_OP_CALL) { return n; }
+    if (op == _MUHARRIR_OP_NEG || op == _MUHARRIR_OP_PERCENT || op == _MUHARRIR_OP_FACTORIAL) { return 1; }
+    return 2;
+}
+
+# The bytes a pass may gather before what is still needed is moved to a new region.
+const _MUHARRIR_EXPR_KEEP = 4194304;
+
+# Runs the program once at c's precision. Returns the result's bits, with c.code 0, or anything with the code of what
+# went wrong. `slots` has a word for each step. A program that an error of form ended has no result.
+fn _muharrir_expr_run(x: *MuharrirExpr, c: *MuharrirReal, slots): i64 {
+    var b: *MuharrirBuf = _muharrir_expr_code(x);
+    var depth = 0;
+    var i = 0;
+    var op = 0;
+    while (i < b.len) {
+        var at = b.ptr + 24 * i;
+        op = load64(at);
+        var n = load64(at + 16);
+        var v = _muharrir_step(x, c, op, load64(at + 8), n, slots + 8 * depth);
+        if (c.code == _MHR_HUGE && x.form == 0) { return _muharrir_expr_huge(x, c, i); }
+        if (c.code != 0) { return 0; }
+        depth = depth - _muharrir_takes(op, n);
+        store64(slots + 8 * depth, v);
+        depth = depth + 1;
+        var mem: *MuharrirRegion = _mhr_mem(c);
+        if (mem.held > _MUHARRIR_EXPR_KEEP) { _muharrir_expr_compact(c, slots, depth); }
+        i = i + 1;
+    }
+    if (x.form != 0) { return 0; }
+    var bits = _mhr_to_f64(c, load64(slots));
+    if (c.code != 0) { return 0; }
+    if ((bits & 0x7FF0000000000000) != 0x7FF0000000000000) { return bits; }
+    if (op == _MUHARRIR_OP_CALL) { return _muharrir_infinite(x, c, load64(b.ptr + 24 * b.len - 16)); }
+    return _muharrir_not_finite(x, c, bits);
+}
+
+# Step `i` gave a value past 2^(2^40), more than is followed. As the result, perhaps with its sign changed, it is an
+# overflow. Anything else might still come back from there, and is not decided. Returns 0.
+fn _muharrir_expr_huge(x: *MuharrirExpr, c: *MuharrirReal, i): i64 {
+    var b: *MuharrirBuf = _muharrir_expr_code(x);
+    var op = load64(b.ptr + 24 * i);
+    var inf = 0x7FF0000000000000;
+    if (c.huge < 0) { inf = 0xFFF0000000000000; }
+    c.code = 0;
+    if (op == _MUHARRIR_OP_CALL && i + 1 == b.len) { return _muharrir_infinite(x, c, load64(b.ptr + 24 * i + 8)); }
+    i = i + 1;
+    while (i < b.len) {
+        if (load64(b.ptr + 24 * i) != _MUHARRIR_OP_NEG) {
+            c.code = MUHARRIR_ERR_EXPR_UNRESOLVED;
+            return 0;
+        }
+        inf = inf ^ 0x8000000000000000;
+        i = i + 1;
+    }
+    return _muharrir_not_finite(x, c, inf);
+}
+
+# Moves the `n` numbers on the stack to a new region and frees the old one.
+fn _muharrir_expr_compact(c: *MuharrirReal, slots, n): i64 {
+    var fresh: MuharrirReal;
+    _mhr_open(&fresh, c.prec, c.last);
+    var i = 0;
+    while (i < n) {
+        store64(slots + 8 * i, _muharrir_num_copy(&fresh, load64(slots + 8 * i)));
+        i = i + 1;
+    }
+    _mhr_close(c);
+    var to: *MuharrirRegion = _mhr_mem(c);
+    var from: *MuharrirRegion = _mhr_mem(&fresh);
+    to.block = from.block;
+    to.at = from.at;
+    to.end = from.end;
+    to.held = from.held;
+    c.code = fresh.code;
+    c.pi = 0;
+    c.ln2 = 0;
+    return 0;
+}
+
+# A copy of v in c's memory.
+fn _muharrir_num_copy(c: *MuharrirReal, v: *MuharrirNum): *MuharrirNum {
+    var n = _muharrir_nat_copy(c, v.n);
+    var d = 0;
+    if (v.d != 0) { d = _muharrir_nat_copy(c, v.d); }
+    return _mhr_num(c, v.ball, v.s, n, d, v.e, v.rm, v.re);
+}
+fn _muharrir_nat_copy(c: *MuharrirReal, a): i64 {
+    var r = _mhr_nat(c, load64(a));
+    if (r != 0) { memcpy(r, a, 8 * load64(a) + 8); }
+    return r;
+}
+
+# Runs the program at rising precision until the result is certain, and puts it at `out`. 0.24.0 evaluates as it reads,
+# so with an error of form in x.form, a function or a division that fails before that place is the error instead.
+fn _muharrir_expr_solve(x: *MuharrirExpr, out): i64 {
+    var b: *MuharrirBuf = _muharrir_expr_code(x);
+    var slots = fl_alloc(8 * b.len + 8);
+    if (slots == 0) { return muharrir_error_set(x.err, MUHARRIR_ERR_OUT_OF_MEMORY, ""); }
+    var c: MuharrirReal;
+    _mhr_open(&c, _MHR_FIRST, 0);
+    var bits = _muharrir_expr_run(x, &c, slots);
+    var pass = 1;
+    var top = 0;                                  # the exponents met so far, as the last pass allows for them
+    var low = 0;
+    loop {
+        var more = 0;
+        if (c.top > top && top < _MHR_TOP) {
+            top = _mhr_min(c.top, _MHR_TOP);
+            more = 1;
+        }
+        if (-c.low > low && low < _MHR_TOP) {
+            low = _mhr_min(-c.low, _MHR_TOP);
+            more = 1;
+        }
+        _mhr_close(&c);
+        # The last pass is made again if it met an exponent that no pass before it had.
+        if (c.code != _MHR_RETRY && (c.code != MUHARRIR_ERR_EXPR_UNRESOLVED || pass < 3 || more == 0)) { break; }
+        var prec = _MHR_SECOND;
+        if (pass > 1) { prec = _MHR_LAST + top + low; }
+        _mhr_open(&c, prec, pass > 1);
+        bits = _muharrir_expr_run(x, &c, slots);
+        pass = pass + 1;
+    }
+    fl_free(slots);
+    if (x.form != 0) {
+        if (c.code == MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO || c.code == MUHARRIR_ERR_EVAL_MATH) { return c.code; }
+        return x.form;
+    }
+    if (c.code == 0) {
+        store64(out, bits);
+    } elif (c.code == MUHARRIR_ERR_OUT_OF_MEMORY || c.code == MUHARRIR_ERR_EXPR_UNRESOLVED) {
+        muharrir_error_set(x.err, c.code, "");
+    }
+    return c.code;
+}
+
+# ── the public functions ────────────────────────────────────────────────────────────────────────────────────────────
+
+# How many bytes of Unicode white space the `n` at p start with, 0 when the first character is something else.
+#must_use
+fn _muharrir_space_at(p, n): i64 {
+    if (n <= 0) { return 0; }
+    var a = load8(p);
+    if (a == 32 || (a >= 9 && a <= 13)) { return 1; }
+    if (n < 2) { return 0; }
+    var b = load8(p + 1);
+    if (a == 0xC2 && (b == 0x85 || b == 0xA0)) { return 2; }                              # U+0085, U+00A0
+    if (n < 3) { return 0; }
+    var d = load8(p + 2);
+    if (a == 0xE1 && b == 0x9A && d == 0x80) { return 3; }                                # U+1680
+    if (a == 0xE3 && b == 0x80 && d == 0x80) { return 3; }                                # U+3000
+    if (a != 0xE2) { return 0; }
+    # U+2000 to U+200A, U+2028, U+2029, U+202F and U+205F
+    if (b == 0x80 && ((d >= 0x80 && d <= 0x8A) || d == 0xA8 || d == 0xA9 || d == 0xAF)) { return 3; }
+    if (b == 0x81 && d == 0x9F) { return 3; }
+    return 0;
+}
+
+# The bytes of `s` without the white space around them, as Rust's trim cuts it: where they start and how many.
+#must_use
+fn _muharrir_trim(s: Str): (i64, i64) {
+    var p = str_data(s);
+    var n = str_len(s);
+    var k = _muharrir_space_at(p, n);
+    while (k > 0) {
+        p = p + k;
+        n = n - k;
+        k = _muharrir_space_at(p, n);
+    }
+    k = 1;
+    while (k > 0) {
+        k = 0;
+        var w = 1;
+        while (w <= 3 && k == 0) {
+            if (n >= w && _muharrir_space_at(p + n - w, w) == w) { k = w; }
+            w = w + 1;
+        }
+        n = n - k;
+    }
+    return (p, n);
+}
+
+# The first of the functions that can run without end, or overflow, that the text names, or 0. As in 0.24.0 it is looked
+# for anywhere in a text with a "(".
+#must_use
+fn _muharrir_unbounded(p, n): cstring {
+    if (memchr(p, 40, n) < 0) { return 0; }
+    var name = "binomial\0choose\0nextprime\0totient\0";
+    while (load8(name) != 0) {
+        var len = strlen(name);
+        var i = 0;
+        while (i + len <= n) {
+            if (memeq(p + i, name, len) == 1) { return name; }
+            i = i + 1;
+        }
+        name = name + len + 1;
+    }
+    return 0;
+}
+
+# Evaluates the expression `text` and puts its value at `out`, an f64: the exact value of what is written, rounded once
+# to the nearest f64 and always finite. On a failure `out` is as it was, and `err`, which may be 0, says why:
+# MUHARRIR_ERR_EXPR_EMPTY, _TOO_LONG (more than MUHARRIR_MAX_EXPR_LEN bytes), _UNSUPPORTED (`binomial`, `choose`,
+# `nextprime` and `totient`), _NOT_FINITE, one of the codes of muharrir_error_is_eval, _UNRESOLVED, or
+# MUHARRIR_ERR_OUT_OF_MEMORY.
+fn muharrir_eval_f64(text: Str, out, err: *MuharrirError): i64 {
+    var p, n = _muharrir_trim(text);
+    if (n == 0) { return muharrir_error_set(err, MUHARRIR_ERR_EXPR_EMPTY, ""); }
+    if (n > MUHARRIR_MAX_EXPR_LEN) {
+        muharrir_error_set(err, MUHARRIR_ERR_EXPR_TOO_LONG, "");
+        if (err != 0) { err.number = n; }
+        return MUHARRIR_ERR_EXPR_TOO_LONG;
+    }
+    var name = _muharrir_unbounded(p, n);
+    if (name != 0) { return _muharrir_error_text(err, MUHARRIR_ERR_EXPR_UNSUPPORTED, name, 0, 0); }
+    var x: MuharrirExpr;
+    x.text = p;
+    x.len = n;
+    x.at = 0;
+    x.form = 0;
+    x.err = err;
+    muharrir_buf_init(_muharrir_expr_tokens(&x));
+    muharrir_buf_init(_muharrir_expr_code(&x));
+    var e = _muharrir_expr_tokenize(&x);
+    var read = e == MUHARRIR_ERR_NONE;            # a text that is not made of tokens fails before anything runs
+    if (read) { e = _muharrir_parse_expr(&x, 0); }
+    if (e == MUHARRIR_ERR_NONE && _muharrir_expr_kind(&x, x.at) != _MUHARRIR_TOK_END) {
+        var digits[24];
+        e = _muharrir_expr_fail(&x, MUHARRIR_ERR_EVAL_PARSE, "Unexpected token at position ", &digits,
+          fmt_int_buf(x.at, &digits), "");
+    }
+    x.form = e;
+    if (read == 1 && e != MUHARRIR_ERR_OUT_OF_MEMORY) { e = _muharrir_expr_solve(&x, out); }
+    muharrir_buf_drop(_muharrir_expr_tokens(&x));
+    muharrir_buf_drop(_muharrir_expr_code(&x));
+    #ifdef MUHARRIR_LOGGING
+    var seen: MuharrirText;
+    seen.data = p;
+    seen.len = n;
+    _muharrir_event(SK_TRACE, "muharrir::expr", "expression evaluated", "expr", &seen, "?ok",
+      e == MUHARRIR_ERR_NONE, 0, 0);
+    #endif
+    return e;
+}
+
+# The value of `text`, or `otherwise` when it has none.
+#must_use
+fn muharrir_eval_or(text: Str, otherwise: f64): f64 {
+    var v: f64 = otherwise;
+    var e = muharrir_eval_f64(text, &v, 0);
+    return v;
+}
+
+# As muharrir_eval_f64, but an expression that fails is tried as a plain number, such as `+5`, and one that is neither
+# is MUHARRIR_ERR_EXPR_PARSE_FAILED with the whole text. One too long, and memory refused, stay what they are.
+fn muharrir_eval_or_parse(text: Str, out, err: *MuharrirError): i64 {
+    var e = muharrir_eval_f64(text, out, err);
+    if (e == MUHARRIR_ERR_NONE || e == MUHARRIR_ERR_EXPR_TOO_LONG || e == MUHARRIR_ERR_OUT_OF_MEMORY) { return e; }
+    # Every number that Rust's parse::<f64> reads is an expression too, with the same value, but for the words for an
+    # infinity and a NaN, which are no result: there is nothing left to try.
+    return muharrir_error_set(err, MUHARRIR_ERR_EXPR_PARSE_FAILED, text);
+}

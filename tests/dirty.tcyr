@@ -1,0 +1,51 @@
+# dirty.tcyr — 0.24.0's 7 tests of its unsaved-changes tracking.
+
+include "tests/core.cyr"
+
+fn main(): i64 {
+    begin();
+    var d: MuharrirDirtyState;
+
+    test_group("new_is_clean, default_is_clean");
+    muharrir_dirty_init(&d);
+    assert_eq(muharrir_dirty_is_clean(&d), 1, "clean at first");
+    assert_eq(muharrir_dirty_is_dirty(&d), 0, "not dirty");
+    assert_eq(muharrir_dirty_changes_since_save(&d), 0, "no changes");
+
+    test_group("mark_dirty");
+    muharrir_dirty_mark(&d);
+    assert_eq(muharrir_dirty_is_dirty(&d), 1, "dirty after an edit");
+    assert_eq(muharrir_dirty_generation(&d), 1, "one edit");
+    assert_eq(muharrir_dirty_changes_since_save(&d), 1, "since the save");
+
+    test_group("mark_clean_after_dirty");
+    muharrir_dirty_mark(&d);
+    muharrir_dirty_mark_clean(&d);
+    assert_eq(muharrir_dirty_is_clean(&d), 1, "clean after a save");
+    assert_eq(muharrir_dirty_changes_since_save(&d), 0, "no changes since");
+    assert_eq(muharrir_dirty_save_point(&d), 2, "saved after two edits");
+
+    test_group("dirty_after_save_then_edit");
+    muharrir_dirty_mark(&d);
+    assert_eq(muharrir_dirty_is_dirty(&d), 1, "dirty again");
+    assert_eq(muharrir_dirty_changes_since_save(&d), 1, "by one edit");
+
+    test_group("reset");
+    muharrir_dirty_reset(&d);
+    assert_eq(muharrir_dirty_is_clean(&d), 1, "clean");
+    assert_eq(muharrir_dirty_generation(&d), 0, "no edits");
+    assert_eq(muharrir_dirty_save_point(&d), 0, "nor saves");
+
+    test_group("multiple_edits_between_saves");
+    var i = 0;
+    while (i < 10) {
+        muharrir_dirty_mark(&d);
+        i = i + 1;
+    }
+    assert_eq(muharrir_dirty_changes_since_save(&d), 10, "ten edits");
+    muharrir_dirty_mark_clean(&d);
+    assert_eq(muharrir_dirty_changes_since_save(&d), 0, "saved");
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

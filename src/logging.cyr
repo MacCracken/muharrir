@@ -1,0 +1,47 @@
+# logging.cyr — the events that 0.24.0 traces, on lib/sakshi.cyr. The whole file is compiled only with
+# `-D MUHARRIR_LOGGING`, and without the flag the library has no logging code at all.
+#
+# Events go out at sakshi's level, which the program sets with sakshi_set_level, as Rust's go to the program's
+# subscriber. A program that defines MUHARRIR_LOGGING adds `sakshi` to its own stdlib leaves.
+
+#ifdef MUHARRIR_LOGGING
+# One event: "<target>: <message>" and up to three fields, as tracing-subscriber's formatter writes them. A field is a
+# key and a word, and a key of 0 is none. The key's first byte says what the word is, as Rust's types say it: a letter
+# is a `Str` in quotes, `%` a `Str` as it is, `#` an unsigned integer and `?` a bool. Text that memory refuses is left
+# out.
+fn _muharrir_event(level, target: cstring, message: cstring, k1: cstring, v1, k2: cstring, v2, k3: cstring, v3): i64 {
+    if (level > sakshi_get_level()) { return 0; }
+    var ev: MuharrirBuf;
+    muharrir_buf_init(&ev);
+    var e = _muharrir_buf_cstr(&ev, target) | _muharrir_buf_cstr(&ev, ": ") | _muharrir_buf_cstr(&ev, message);
+    if (k1 != 0) { e = e | _muharrir_event_field(&ev, k1, v1); }
+    if (k2 != 0) { e = e | _muharrir_event_field(&ev, k2, v2); }
+    if (k3 != 0) { e = e | _muharrir_event_field(&ev, k3, v3); }
+    if (e != MUHARRIR_ERR_NONE) { ev.len = 0; }
+    match level {
+        SK_ERROR => { sakshi_error(ev.ptr, ev.len); }
+        SK_WARN => { sakshi_warn(ev.ptr, ev.len); }
+        SK_INFO => { sakshi_info(ev.ptr, ev.len); }
+        SK_DEBUG => { sakshi_debug(ev.ptr, ev.len); }
+        _ => { sakshi_trace(ev.ptr, ev.len); }
+    }
+    return muharrir_buf_drop(&ev);
+}
+
+# Appends " <key>=<word>", the word as the key's first byte says.
+#must_use
+fn _muharrir_event_field(ev: *MuharrirBuf, key: cstring, word): i64 {
+    var kind = load8(key);
+    var name = key;
+    if (kind == 37 || kind == 35 || kind == 63) { name = key + 1; }
+    var e = _muharrir_buf_cstr(ev, " ") | _muharrir_buf_cstr(ev, name) | _muharrir_buf_cstr(ev, "=");
+    if (kind == 35) { return e | _muharrir_buf_u64(ev, word); }
+    if (kind == 63) {
+        if (word == 0) { return e | _muharrir_buf_cstr(ev, "false"); }
+        return e | _muharrir_buf_cstr(ev, "true");
+    }
+    var s: Str = _muharrir_text_str(word);
+    if (kind == 37) { return e | muharrir_buf_put(ev, s); }
+    return e | _muharrir_json_put_str(ev, s);         # Rust's Debug and JSON quote ordinary text alike
+}
+#endif

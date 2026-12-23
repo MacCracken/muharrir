@@ -1,73 +1,90 @@
 name: Release
+
 on:
   push:
-    tags: ["*"]
+    tags: ['[0-9]+.[0-9]+.[0-9]+*']
+
 permissions:
   contents: write
+
 jobs:
   ci:
     name: CI Gate
     uses: ./.github/workflows/ci.yml
-  build:
-    name: Build (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
+
+  release:
+    name: Build & Release
     needs: [ci]
-    env:
-      # rust-toolchain.toml would otherwise override the toolchain installed below.
-      RUSTUP_TOOLCHAIN: "1.100"
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            name: linux-amd64
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            name: linux-arm64
-            cross: true
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            name: macos-arm64
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100"
-      - run: rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - name: Cross deps (arm64)
-        if: matrix.cross
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          mkdir -p .cargo
-          echo '[target.aarch64-unknown-linux-gnu]' >> .cargo/config.toml
-          echo 'linker = "aarch64-linux-gnu-gcc"' >> .cargo/config.toml
-      - run: cargo build --release --target ${{ matrix.target }}
-  publish:
-    name: Publish to crates.io
     runs-on: ubuntu-latest
-    needs: [ci, build]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Verify version
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (pinned, as ci.yml's)
+
+      - name: Verify version consistency
+        # VERSION is the single source of truth; cyrius.cyml derives it
+        # via version = "${file:VERSION}". Both must equal the pushed tag
+        # (matches patra / sigil).
         run: |
           FILE_VERSION=$(cat VERSION | tr -d '[:space:]')
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          [ "$FILE_VERSION" = "$TAG_VERSION" ] || { echo "VERSION mismatch: file=$FILE_VERSION tag=$TAG_VERSION"; exit 1; }
-      - run: cargo publish
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-  release:
-    name: Create GitHub Release
-    runs-on: ubuntu-latest
-    needs: [ci, build, publish]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: softprops/action-gh-release@v2
+          CYML_RAW=$(grep '^version = ' cyrius.cyml | head -1 | sed 's/version = "\(.*\)"/\1/')
+          if [ "$CYML_RAW" = "\${file:VERSION}" ]; then
+              CYML_VERSION="$FILE_VERSION"
+          else
+              CYML_VERSION="$CYML_RAW"
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          [ "$FILE_VERSION" = "$TAG" ] || { echo "VERSION ($FILE_VERSION) != tag ($TAG)"; exit 1; }
+          [ "$CYML_VERSION" = "$TAG" ] || { echo "cyrius.cyml ($CYML_RAW) != tag ($TAG)"; exit 1; }
+          echo "Version verified: $TAG (cyml: $CYML_RAW)"
+
+      - name: Install Cyrius toolchain
+        # Canonical installer — see ci.yml for rationale.
+        run: |
+          set -e
+          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+          echo "Installing Cyrius $CYRIUS_VERSION"
+          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
+            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve dependencies
+        # --locked: the release builds from the committed lib/ and cyrius.lock, as CI does, and writes nothing.
+        run: cyrius deps --locked
+
+      - name: Bundle current
+        # dist/ is what a consumer's `cyrius deps` vendors from this tag.
+        run: cyrius distlib --check
+
+      - name: Extract changelog
+        # The tagged section of CHANGELOG.md is the release body; a tag with no section, or an empty one, is refused.
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          BODY=$(awk "/^## \\[$TAG\\]/{found=1; next} /^## \\[/{if(found) exit} found{print}" CHANGELOG.md)
+          if [ -z "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
+            echo "::error::CHANGELOG.md has no section (or an empty one) for $TAG"
+            exit 1
+          fi
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/release-body.md"
+
+      - name: Assets — the source tarball, the bundle with its dependency sidecar, and their checksums
+        # muharrir is a library: what it publishes is its source and its bundle, not the scaffold binary src/main.cyr builds.
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NAME="${{ github.event.repository.name }}"
+          mkdir -p build/release
+          git archive --format=tar.gz --prefix="$NAME-$TAG/" -o "build/release/$NAME-$TAG.tar.gz" HEAD
+          cp dist/*.cyr dist/*.deps build/release/
+          cd build/release
+          sha256sum "$NAME-$TAG.tar.gz" *.cyr *.deps > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4, Node 24 (pinned, as jivanu's)
         with:
-          generate_release_notes: true
+          name: "${{ github.event.repository.name }} ${{ github.ref_name }}"
+          body_path: ${{ runner.temp }}/release-body.md
+          fail_on_unmatched_files: true
+          files: |
+            build/release/${{ github.event.repository.name }}-${{ github.ref_name }}.tar.gz
+            build/release/*.cyr
+            build/release/*.deps
+            build/release/SHA256SUMS

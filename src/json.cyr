@@ -1,0 +1,196 @@
+# json.cyr — the parts muharrir's JSON is made of: what serde_json writes for 0.24.0's types, byte for byte, and what
+# it reads.
+#
+# A `_to_json` function appends to a MuharrirBuf. A `_from_json` function reads a document from memory. Both return a
+# code, and change their output only when they succeed. bayan reads a document with one call inside another for each
+# level of nesting, 128 at the most: that takes up to 116 KB of stack.
+
+# ── writing ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+# Each appends to `out` and returns MUHARRIR_ERR_NONE or MUHARRIR_ERR_OUT_OF_MEMORY, so a codec ORs the results and, on
+# a failure, puts `out.len` back.
+
+# Appends `s` in quotes with serde_json's escapes: `\"`, `\\`, `\b \t \n \f \r`, and \u00xx for the other control
+# characters.
+#must_use
+fn _muharrir_json_put_str(out: *MuharrirBuf, s: Str): i64 {
+    var p = str_data(s);
+    var n = str_len(s);
+    var e = _muharrir_buf_cstr(out, "\"");
+    var from = 0;                                 # what is still to be written starts here
+    var i = 0;
+    while (i < n) {
+        var ch = load8(p + i);
+        if (ch < 32 || ch == 34 || ch == 92) {
+            e = e | _muharrir_buf_append(out, p + from, i - from, 1) | _muharrir_json_escape(out, ch);
+            from = i + 1;
+        }
+        i = i + 1;
+    }
+    return e | _muharrir_buf_append(out, p + from, n - from, 1) | _muharrir_buf_cstr(out, "\"");
+}
+
+# Appends the escape of `ch`.
+#must_use
+fn _muharrir_json_escape(out: *MuharrirBuf, ch): i64 {
+    match ch {
+        34 => { return _muharrir_buf_cstr(out, "\\\""); }
+        92 => { return _muharrir_buf_cstr(out, "\\\\"); }
+        8 => { return _muharrir_buf_cstr(out, "\\b"); }
+        9 => { return _muharrir_buf_cstr(out, "\\t"); }
+        10 => { return _muharrir_buf_cstr(out, "\\n"); }
+        12 => { return _muharrir_buf_cstr(out, "\\f"); }
+        13 => { return _muharrir_buf_cstr(out, "\\r"); }
+        _ => { }
+    }
+    var hex = "0123456789abcdef";
+    return _muharrir_buf_cstr(out, "\\u00") | _muharrir_buf_append(out, hex + (ch >> 4), 1, 1)
+    | _muharrir_buf_append(out, hex + (ch & 15), 1, 1);
+}
+
+# Appends `"name":`, with a comma before it unless it is the object's first field.
+#must_use
+fn _muharrir_json_put_key(out: *MuharrirBuf, name: cstring): i64 {
+    return _muharrir_json_put_comma(out) | _muharrir_buf_cstr(out, "\"") | _muharrir_buf_cstr(out, name)
+    | _muharrir_buf_cstr(out, "\":");
+}
+
+# Appends a comma, unless an object or an array has just been opened.
+#must_use
+fn _muharrir_json_put_comma(out: *MuharrirBuf): i64 {
+    if (out.len == 0) { return MUHARRIR_ERR_NONE; }
+    var last = load8(out.ptr + out.len - 1);
+    if (last == 123 || last == 91) { return MUHARRIR_ERR_NONE; }
+    return _muharrir_buf_cstr(out, ",");
+}
+
+#must_use
+fn _muharrir_json_put_bool(out: *MuharrirBuf, yes): i64 {
+    if (yes == 0) { return _muharrir_buf_cstr(out, "false"); }
+    return _muharrir_buf_cstr(out, "true");
+}
+
+# The outcome `e` of appending from out.len = `before` on: a failure takes back what was written.
+fn _muharrir_json_wrote(out: *MuharrirBuf, before, e): i64 {
+    if (e != MUHARRIR_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# ── reading ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+# bayan parses the document into a tree, and these read the tree by serde's rules. The first thing wrong is kept, and
+# every read after it does nothing, so a codec reads its fields in a row and looks at the outcome once.
+
+# A document being read. `code` is the first failure's, `err` the caller's record for its message, and `name` the field
+# last looked up.
+struct MuharrirJson { mem: MuharrirRegion; code; err: *MuharrirError; name; }
+
+# The region inside `r`, which holds the tree.
+#must_use
+fn _muharrir_json_mem(r: *MuharrirJson): *MuharrirRegion {
+    var p = r;
+    return p + offsetof(MuharrirJson, mem);
+}
+
+# Parses the bytes of `text`, one JSON value with blanks around it, for `r`. Returns the tree's root, or 0 when the
+# bytes are not that or memory ran out. Pair it with _muharrir_json_close, whatever it returns.
+fn _muharrir_json_open(r: *MuharrirJson, text: Str, err: *MuharrirError): i64 {
+    _muharrir_region_init(_muharrir_json_mem(r));
+    r.code = MUHARRIR_ERR_NONE;
+    r.err = err;
+    r.name = "";
+    var ps[_JP_STATE_SIZE];
+    var keep = JSON_OPT_KEEP_DUPLICATES | JSON_OPT_KEEP_OUT_OF_RANGE;        # serde minds them only in fields it reads
+    var v = bayan_json_v_parse_opts_a(_muharrir_json_mem(r), &ps, str_data(text), str_len(text), keep, 0);
+    if (v != 0 && r.mem.refused == 0) { return v; }
+    _muharrir_json_refuse(r, bayan_json_state_error(&ps));
+    if (err == 0 || r.code != MUHARRIR_ERR_JSON) { return 0; }
+    var m: *MuharrirBuf = _muharrir_error_msg(err);
+    if (m.len == 0) { return 0; }                 # no memory for the reason, so none is asked for the place
+    var e = _muharrir_buf_cstr(m, " at byte ") | _muharrir_buf_int(m, bayan_json_state_error_pos(&ps));
+    if (e != MUHARRIR_ERR_NONE) { m.len = 0; }
+    return 0;
+}
+
+# Frees the tree. Returns the read's outcome: MUHARRIR_ERR_NONE, MUHARRIR_ERR_JSON or MUHARRIR_ERR_OUT_OF_MEMORY.
+fn _muharrir_json_close(r: *MuharrirJson): i64 {
+    _muharrir_region_drop(_muharrir_json_mem(r));
+    return r.code;
+}
+
+# Fails the read, unless it has failed already: "<field>: <why>" goes to the caller's record. Returns 0.
+fn _muharrir_json_refuse(r: *MuharrirJson, why: cstring): i64 {
+    if (r.code != MUHARRIR_ERR_NONE) { return 0; }
+    r.code = MUHARRIR_ERR_JSON;
+    if (r.mem.refused == 1) { r.code = MUHARRIR_ERR_OUT_OF_MEMORY; }
+    var colon = ": ";
+    if (load8(r.name) == 0) { colon = ""; }
+    _muharrir_error_text(r.err, r.code, r.name, colon, why);
+    return 0;
+}
+
+# Refuses the node `v` as not `what`, or as missing. Returns 0.
+fn _muharrir_json_not(r: *MuharrirJson, v, what: cstring): i64 {
+    if (v == 0) { return _muharrir_json_refuse(r, "missing"); }
+    return _muharrir_json_refuse(r, what);
+}
+
+# The node `v` as a struct of `n` fields, which serde reads from an object by name or an array by position: v, or 0
+# when it is neither.
+fn _muharrir_json_struct(r: *MuharrirJson, v, n): i64 {
+    if (r.code != MUHARRIR_ERR_NONE) { return 0; }
+    if (bayan_json_v_is_obj(v)) { return v; }
+    if (bayan_json_v_is_arr(v) && bayan_json_v_arr_len(v) == n) { return v; }
+    return _muharrir_json_not(r, v, "expected an object with the type's fields");
+}
+
+# Field `i`, named `name`, of the struct node `v`: its node, or 0 when it is absent or the read has failed. An object
+# that names it twice is refused; names the type does not have are passed over.
+fn _muharrir_json_field(r: *MuharrirJson, v, i, name: cstring): i64 {
+    if (r.code != MUHARRIR_ERR_NONE) { return 0; }
+    r.name = name;
+    if (bayan_json_v_is_arr(v)) { return bayan_json_v_arr_get(v, i); }
+    if (bayan_json_v_obj_count_by_cstr(v, name) > 1) { return _muharrir_json_refuse(r, "given twice"); }
+    return bayan_json_v_obj_get_by_cstr(v, name);
+}
+
+# The node `v` as a `Str` in the tree, "" when it is not a string.
+fn _muharrir_json_str(r: *MuharrirJson, v): Str {
+    if (r.code == MUHARRIR_ERR_NONE && bayan_json_v_is_str(v)) { return bayan_json_v_str(v); }
+    _muharrir_json_not(r, v, "expected a string");
+    return _muharrir_empty();
+}
+
+# The node `v` as an integer from 0 up: all 64 bits of a u64, as Rust's `u64` and `usize` read it.
+fn _muharrir_json_u64(r: *MuharrirJson, v): i64 {
+    if (bayan_json_v_is_uint(v)) { return bayan_json_v_uint(v); }
+    if (bayan_json_v_is_int(v)) {
+        if (bayan_json_v_int(v) >= 0) { return bayan_json_v_int(v); }
+    }
+    return _muharrir_json_not(r, v, "expected an unsigned integer");
+}
+
+# The node `v` as an array: v, or 0.
+fn _muharrir_json_array(r: *MuharrirJson, v): i64 {
+    if (r.code == MUHARRIR_ERR_NONE && bayan_json_v_is_arr(v)) { return v; }
+    return _muharrir_json_not(r, v, "expected an array");
+}
+
+# The node `v` as a bool.
+fn _muharrir_json_bool(r: *MuharrirJson, v): i64 {
+    if (bayan_json_v_is_bool(v)) { return bayan_json_v_bool(v); }
+    return _muharrir_json_not(r, v, "expected true or false");
+}
+
+# The node `v` as one of `n` names, those that `name_of(k)` gives for 0 ≤ k < n: its k. It is how serde reads an enum.
+fn _muharrir_json_variant(r: *MuharrirJson, v, name_of, n): i64 {
+    if (r.code != MUHARRIR_ERR_NONE || bayan_json_v_is_str(v) == false) {
+        return _muharrir_json_not(r, v, "expected a name");
+    }
+    var s: Str = _muharrir_text_str(bayan_json_v_str(v));
+    var k = 0;
+    while (k < n) {
+        var name = fncall1(name_of, k);
+        if (strlen(name) == str_len(s) && memeq(name, str_data(s), str_len(s)) == 1) { return k; }
+        k = k + 1;
+    }
+    return _muharrir_json_refuse(r, "not one of its names");
+}

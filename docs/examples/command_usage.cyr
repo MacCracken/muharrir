@@ -1,0 +1,172 @@
+# command_usage.cyr — a document whose edits are undone and redone, one of them a group, and the trail of what was done:
+# 0.24.0's examples/command_usage.rs.
+#
+#   cyrius build docs/examples/command_usage.cyr build/command_usage && ./build/command_usage
+#
+# It prints command_usage.expected.
+
+include "lib/hashmap.cyr"
+include "lib/ct.cyr"
+include "lib/keccak.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "lib/slice.cyr"
+include "lib/random.cyr"
+include "lib/patra.cyr"
+include "lib/sigil-mldsa.cyr"
+include "lib/sigil_sha_ni.cyr"
+include "lib/sigil_sha256.cyr"
+include "lib/sigil_hex.cyr"
+include "lib/libro.cyr"
+include "dist/muharrir.cyr"
+include "dist/muharrir-history.cyr"
+
+# ── a document ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A few lines, each a C string that somebody else keeps.
+struct Document { count; lines: i64[16]; }
+
+fn doc_insert(doc: *Document, at, line): i64 {
+    var i = doc.count;
+    while (i > at) {
+        doc.lines[i] = doc.lines[i - 1];
+        i = i - 1;
+    }
+    doc.lines[at] = line;
+    doc.count = doc.count + 1;
+    return 0;
+}
+
+# Takes line `at` out and returns it.
+fn doc_remove(doc: *Document, at): i64 {
+    var line = doc.lines[at];
+    var i = at + 1;
+    while (i < doc.count) {
+        doc.lines[i - 1] = doc.lines[i];
+        i = i + 1;
+    }
+    doc.count = doc.count - 1;
+    return line;
+}
+
+fn show(what: cstring, doc: *Document): i64 {
+    print(what, strlen(what));
+    print("[", 1);
+    var i = 0;
+    while (i < doc.count) {
+        if (i > 0) { print(", ", 2); }
+        print("\"", 1);
+        var line: cstring = doc.lines[i];
+        print(line, strlen(line));
+        print("\"", 1);
+        i = i + 1;
+    }
+    return println("]");
+}
+
+# ── its two commands ────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The data of both: where, and the line, which a removal fills in when it is applied.
+struct Edit { at; line; }
+
+fn insert_apply(edit: *Edit, doc: *Document): i64 { return doc_insert(doc, edit.at, edit.line); }
+fn insert_reverse(edit: *Edit, doc: *Document): i64 {
+    doc_remove(doc, edit.at);
+    return 0;
+}
+fn insert_name(edit): cstring { return "insert line"; }
+
+fn remove_apply(edit: *Edit, doc: *Document): i64 {
+    edit.line = doc_remove(doc, edit.at);
+    return 0;
+}
+fn remove_name(edit): cstring { return "remove line"; }
+
+fn edit_drop(edit): i64 { return fl_free(edit); }
+
+var insert_ops[4];                                # a MuharrirCommandOps each
+var remove_ops[4];
+
+fn ops_at(p): *MuharrirCommandOps { return p; }
+
+fn set_ops(table, apply, reverse, describe): i64 {
+    var ops: *MuharrirCommandOps = ops_at(table);
+    ops.apply = apply;
+    ops.reverse = reverse;
+    ops.describe = describe;
+    ops.drop = &edit_drop;
+    return 0;
+}
+
+fn as_edit(p): *Edit { return p; }
+
+# Makes `c` a command with an Edit of its own, which its `drop` frees.
+fn command(c: *MuharrirCommand, ops, at, line): i64 {
+    var edit: *Edit = as_edit(fl_alloc(sizeof(Edit)));
+    if (edit == 0) { return MUHARRIR_ERR_OUT_OF_MEMORY; }
+    edit.at = at;
+    edit.line = line;
+    c.data = edit;
+    c.ops = ops_at(ops);
+    return MUHARRIR_ERR_NONE;
+}
+
+# ── the example ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn edit_and_undo(): i64 {
+    var doc: Document;
+    doc.count = 0;
+    var h: MuharrirCommandHistory;
+    muharrir_command_history_init_with(&h, 100);
+
+    # Three lines, one command each. What a command does not get to do comes back as a code.
+    var c: MuharrirCommand;
+    var e = command(&c, &insert_ops, 0, "Hello") | muharrir_command_history_execute(&h, &c, &doc);
+    e = e | command(&c, &insert_ops, 1, "World") | muharrir_command_history_execute(&h, &c, &doc);
+    e = e | command(&c, &insert_ops, 2, "!") | muharrir_command_history_execute(&h, &c, &doc);
+    show("After inserts: ", &doc);
+
+    # A removal and an insertion as one command.
+    var two: MuharrirCommand[2];
+    e = e | command(&two, &remove_ops, 1, 0);
+    e = e | command(&two + sizeof(MuharrirCommand), &insert_ops, 1, "Muharrir");
+    e = e | muharrir_compound_init(&c, "replace line", &two, 2) | muharrir_command_history_execute(&h, &c, &doc);
+    show("After replace: ", &doc);
+
+    e = e | muharrir_command_history_undo(&h, &doc, 0);
+    show("After undo:    ", &doc);
+    e = e | muharrir_command_history_redo(&h, &doc, 0);
+    show("After redo:    ", &doc);
+
+    print("\nHistory: ", 10);
+    print_num(muharrir_command_history_undo_count(&h));
+    print(" undo, ", 7);
+    print_num(muharrir_command_history_redo_count(&h));
+    println(" redo");
+    muharrir_command_history_drop(&h);
+    return e;
+}
+
+fn keep_a_trail(): i64 {
+    var h: MuharrirHistory;
+    muharrir_history_init(&h);
+    var e = muharrir_history_record(&h, "example", "insert", "{\"lines\":3}", 0);
+    e = e | muharrir_history_record(&h, "example", "replace", "{\"index\":1}", 0);
+    print("Audit chain: ", 13);
+    print_num(muharrir_history_len(&h));
+    print(" entries, verified=", 19);
+    if (muharrir_history_verify(&h) == 1) { println("true"); } else { println("false"); }
+    muharrir_history_drop(&h);
+    return e;
+}
+
+# Runs the example. Every function gives MUHARRIR_ERR_NONE, which is 0, or a code.
+fn main(): i64 {
+    alloc_init();
+    set_ops(&insert_ops, &insert_apply, &insert_reverse, &insert_name);
+    set_ops(&remove_ops, &remove_apply, &insert_apply, &remove_name);
+    var e = edit_and_undo() | keep_a_trail();
+    return e != MUHARRIR_ERR_NONE;
+}
+var r = main();
+sys_exit_group(r);

@@ -1,0 +1,93 @@
+# concurrent.tcyr — 0.24.0's test that no reader ever sees half of a preferences file while four threads save it.
+
+include "lib/thread.cyr"
+include "tests/core.cyr"
+
+const LONG = 2000;
+var place[64];
+var failed: i64[8];                               # a word for each thread: what went wrong
+
+# The value n as a list of LONG times n.
+fn to_json(n, out: *MuharrirBuf): i64 {
+    var e = _muharrir_buf_cstr(out, "[") | _muharrir_buf_int(out, n);
+    var i = 1;
+    while (i < LONG) {
+        e = e | _muharrir_buf_cstr(out, ",") | _muharrir_buf_int(out, n);
+        i = i + 1;
+    }
+    return e | _muharrir_buf_cstr(out, "]");
+}
+
+# Reads such a list into the word at `to`, and refuses one whose numbers differ.
+fn from_json(to, text: Str, err: *MuharrirError): i64 {
+    var r: MuharrirJson;
+    var v = _muharrir_json_array(&r, _muharrir_json_open(&r, text, err));
+    if (v != 0 && bayan_json_v_arr_len(v) != LONG) { _muharrir_json_refuse(&r, "too short"); }
+    if (r.code == MUHARRIR_ERR_NONE) {
+        var n = _muharrir_json_u64(&r, bayan_json_v_arr_get(v, 0));
+        store64(to, n);
+        var i = 1;
+        while (i < LONG) {
+            if (_muharrir_json_u64(&r, bayan_json_v_arr_get(v, i)) != n) { _muharrir_json_refuse(&r, "two values"); }
+            i = i + 1;
+        }
+    }
+    return _muharrir_json_close(&r);
+}
+
+fn path(): Str { return &place; }
+
+# Saves the value n ten times.
+fn writer(n): i64 {
+    var i = 0;
+    while (i < 10) {
+        var e = muharrir_prefs_save(path(), n, &to_json, 0);
+        #ifdef CYRIUS_TARGET_WIN
+        # Windows before 10, and wine, refuse to replace a file while a reader has it open. The old one stays whole, and
+        # the program saves again.
+        var tries = 0;
+        while (e == MUHARRIR_ERR_IO && tries < 1000) {
+            sleep_ms(1);
+            e = muharrir_prefs_save(path(), n, &to_json, 0);
+            tries = tries + 1;
+        }
+        #endif
+        if (e != MUHARRIR_ERR_NONE) { failed[n] = e; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    begin();
+    var name = test_scratch("muharrir_concurrent");
+    store64(&place, name);
+    store64(&place + 8, strlen(name));
+    test_group("concurrent_saves_never_expose_a_partial_file");
+    fine(muharrir_prefs_save(path(), 0, &to_json, 0), "save");
+    var t: i64[5];
+    var n = 1;
+    while (n <= 4) {
+        t[n] = thread_create(&writer, n);
+        assert(t[n] != 0, "a thread");
+        n = n + 1;
+    }
+    var bad = 0;
+    var i = 0;
+    while (i < 200) {
+        var got = -1;
+        if (muharrir_prefs_load(path(), &got, &from_json, 0) != MUHARRIR_ERR_NONE) { bad = bad + 1; }
+        i = i + 1;
+    }
+    n = 1;
+    while (n <= 4) {
+        thread_join(t[n]);
+        assert_eq(failed[n], 0, "every save went well");
+        n = n + 1;
+    }
+    assert_eq(bad, 0, "every load saw a whole file");
+    assert_eq(xunlink(name), 0, "the file is gone");
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

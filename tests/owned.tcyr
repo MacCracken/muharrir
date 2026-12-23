@@ -1,0 +1,158 @@
+# owned.tcyr — the memory under everything: buffers, texts, regions, the queue and the sort. Rust has these in its
+# standard library, so 0.24.0 has no tests of them.
+
+include "tests/core.cyr"
+
+fn test_sort(): i64 {
+    test_group("the sort is right and stable for every length up to 40");
+    var a: i64[40];
+    var spare: i64[40];
+    var n = 0;
+    var wrong = 0;
+    while (n <= 40) {
+        var i = 0;
+        while (i < n) {
+            # Thousands that repeat, and below them the order they came in.
+            a[i] = (i * 7 % 4) * 1000 + i;
+            i = i + 1;
+        }
+        _muharrir_sort(&a, &spare, n, &by_thousands);
+        i = 1;
+        while (i < n) {
+            var x = a[i - 1];
+            var y = a[i];
+            if (x / 1000 > y / 1000) { wrong = wrong + 1; }
+            if (x / 1000 == y / 1000 && x % 1000 >= y % 1000) { wrong = wrong + 1; }
+            i = i + 1;
+        }
+        n = n + 1;
+    }
+    return assert_eq(wrong, 0, "in order, and equal ones as they came");
+}
+
+fn by_thousands(a, b): i64 { return a / 1000 - b / 1000; }
+
+fn test_words(): i64 {
+    test_group("unsigned words");
+    assert_eq(_muharrir_below(1, 2), 1, "1 < 2");
+    assert_eq(_muharrir_below(2, 2), 0, "2 < 2");
+    assert_eq(_muharrir_below(1, -1), 1, "1 < 2^64 − 1");
+    assert_eq(_muharrir_below(-1, 1), 0, "2^64 − 1 < 1");
+    assert_eq(_muharrir_below(0x7FFFFFFFFFFFFFFF, 0x8000000000000000), 1, "across 2^63");
+    var b: MuharrirBuf;
+    muharrir_buf_init(&b);
+    fine(_muharrir_buf_u64(&b, -1) | _muharrir_buf_cstr(&b, " ") | _muharrir_buf_u64(&b, 0x8000000000000000)
+      | _muharrir_buf_cstr(&b, " ") | _muharrir_buf_u64(&b, 0) | _muharrir_buf_cstr(&b, " ")
+      | _muharrir_buf_int(&b, 0x8000000000000000), "numbers");
+    wrote(&b, "18446744073709551615 9223372036854775808 0 -9223372036854775808", "in digits");
+    return muharrir_buf_drop(&b);
+}
+
+fn test_buffer(): i64 {
+    test_group("a buffer grows, and refuses what cannot be");
+    var b: MuharrirBuf;
+    muharrir_buf_init(&b);
+    says(muharrir_buf_str(&b), "", "an empty one");
+    var i = 0;
+    while (i < 1000) {
+        fine(_muharrir_buf_push(&b, i * i), "push");
+        i = i + 1;
+    }
+    assert_eq(_muharrir_buf_at(&b, 999), 998001, "the last word");
+    _muharrir_buf_remove(&b, 1, 8);
+    assert_eq(_muharrir_buf_at(&b, 0), 0, "one before a removed word");
+    assert_eq(_muharrir_buf_at(&b, 1), 4, "one after it");
+    assert_eq(b.len, 999, "and one less");
+    assert_eq(_muharrir_buf_reserve(&b, 1 << 62, 8), MUHARRIR_ERR_OUT_OF_MEMORY, "2^65 bytes");
+    assert_eq(_muharrir_buf_reserve(&b, -1, 8), MUHARRIR_ERR_NONE, "fewer than there are");
+    assert_eq(b.len, 999, "nothing changed");
+    return muharrir_buf_drop(&b);
+}
+
+fn test_text(): i64 {
+    test_group("a text is a copy that a NUL follows");
+    var t: MuharrirText;
+    fine(_muharrir_text_set(&t, "abc"), "set");
+    says(_muharrir_text_str(&t), "abc", "its bytes");
+    assert_streq(_muharrir_text_cstr(&t), "abc", "as a C string");
+    _muharrir_text_drop(&t);
+    says(_muharrir_text_str(&t), "", "dropped, it is empty");
+    fine(_muharrir_text_set(&t, ""), "set to nothing");
+    assert_streq(_muharrir_text_cstr(&t), "", "as a C string");
+    _muharrir_text_drop(&t);
+    assert_eq(_muharrir_str_cmp("ab", "abc"), -1, "a beginning is before the whole");
+    assert_eq(_muharrir_str_cmp("b", "abc"), 1, "bytes decide");
+    return assert_eq(_muharrir_str_cmp("\xff", "a"), 1, "as unsigned ones");
+}
+
+fn test_queue(): i64 {
+    test_group("a queue against a count, through thousands of steps");
+    var q: MuharrirQueue;
+    _muharrir_queue_init(&q);
+    var first = 0;
+    var next = 0;
+    var wrong = 0;
+    var step = 0;
+    while (step < 5000) {
+        # A walk that grows to a few hundred and comes back.
+        if (step * 7919 % 1000 < 520 || first == next) {
+            wrong = wrong | _muharrir_buf_push(_muharrir_queue_buf(&q), next);
+            next = next + 1;
+        } else {
+            _muharrir_queue_shift(&q, 8);
+            first = first + 1;
+        }
+        if (_muharrir_queue_len(&q) != next - first) { wrong = 1; }
+        if (next > first) {
+            if (load64(_muharrir_queue_at(&q, 0, 8)) != first) { wrong = 1; }
+            if (load64(_muharrir_queue_at(&q, next - first - 1, 8)) != next - 1) { wrong = 1; }
+        }
+        step = step + 1;
+    }
+    assert_eq(wrong, 0, "the first and the last are always right");
+    assert_gt(first, 1000, "many left");
+    return muharrir_buf_drop(_muharrir_queue_buf(&q));
+}
+
+fn test_region(): i64 {
+    test_group("a region gives aligned pieces that do not overlap, and takes them back at once");
+    var before = fl_live_count();
+    var r: MuharrirRegion;
+    _muharrir_region_init(&r);
+    var wrong = 0;
+    var i = 0;
+    var last = 0;
+    while (i < 500) {
+        var size = 1 + i * 37 % 900;
+        var p = _muharrir_region_alloc(&r, size);
+        if (p == 0 || (p & 7) != 0) { wrong = 1; }
+        store64(p, i);
+        if (last != 0 && load64(last) != i - 1) { wrong = 1; }
+        last = p;
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "each holds what it was given");
+    var big = _muharrir_region_alloc(&r, 100000);
+    assert(big != 0, "a piece larger than a block");
+    var more = _muharrir_region_realloc(&r, last, 8, 64);
+    assert_eq(load64(more), 499, "a larger piece starts with the old one's bytes");
+    assert_eq(_muharrir_region_alloc(&r, 0), 0, "nothing for nothing");
+    assert_eq(r.refused, 0, "which is no refusal");
+    assert_eq(_muharrir_region_alloc(&r, 1 << 62), 0, "what cannot be");
+    assert_eq(r.refused, 1, "is one");
+    _muharrir_region_drop(&r);
+    return assert_eq(fl_live_count(), before, "every block was freed");
+}
+
+fn main(): i64 {
+    begin();
+    test_sort();
+    test_words();
+    test_buffer();
+    test_text();
+    test_queue();
+    test_region();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

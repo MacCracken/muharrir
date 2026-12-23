@@ -1,0 +1,307 @@
+# logging.tcyr — every event that 0.24.0 traces, with its level, its words and its fields. The suite compiles them in
+# whatever the command line says.
+
+#ifndef MUHARRIR_LOGGING
+#define MUHARRIR_LOGGING
+#endif
+
+include "lib/abaco.cyr"
+include "tests/core.cyr"
+include "src/expr.cyr"
+
+var last_level = -1;
+var last_text[512];
+var last_len = 0;
+var seen = 0;
+
+# sakshi's hook: keeps the event.
+fn on_event(ts, level, category, msg, n, sixth): i64 {
+    if (n > 4000) { n = 4000; }
+    memcpy(&last_text, msg, n);
+    last_len = n;
+    last_level = level;
+    seen = seen + 1;
+    return 0;
+}
+
+# Checks the last event, and that there was one since the last check.
+fn event(level, want: cstring): i64 {
+    var t: MuharrirText;
+    t.data = &last_text;
+    t.len = last_len;
+    assert_eq(last_level, level, want);
+    says(_muharrir_text_str(&t), want, want);
+    last_level = -1;
+    last_len = 0;
+    return 0;
+}
+
+const BAD = 2001;
+fn works(d, target): i64 { return 0; }
+fn breaks(d, target): i64 { return BAD; }
+fn name_of(d): cstring { return "a \"name\""; }
+
+fn as_ops(p): *MuharrirCommandOps { return p; }
+var good_ops[4];
+var bad_apply[4];
+var bad_reverse[4];
+
+fn ops(at, apply, reverse): i64 {
+    var t: *MuharrirCommandOps = as_ops(at);
+    t.apply = apply;
+    t.reverse = reverse;
+    t.describe = &name_of;
+    t.drop = 0;
+    return 0;
+}
+
+fn make(c: *MuharrirCommand, table): i64 {
+    c.data = 0;
+    c.ops = as_ops(table);
+    return 0;
+}
+
+# A group of two commands.
+fn pair(c: *MuharrirCommand, first, second): i64 {
+    var two: MuharrirCommand[2];
+    make(&two, first);
+    make(&two + sizeof(MuharrirCommand), second);
+    return fine(muharrir_compound_init(c, "pair", &two, 2), "a group");
+}
+
+fn test_command(): i64 {
+    test_group("muharrir::command");
+    ops(&good_ops, &works, &works);
+    ops(&bad_apply, &breaks, &breaks);
+    ops(&bad_reverse, &works, &breaks);
+    var h: MuharrirCommandHistory;
+    muharrir_command_history_init(&h);
+    var c: MuharrirCommand;
+    make(&c, &good_ops);
+    fine(muharrir_command_history_push(&h, &c), "push");
+    event(SK_DEBUG, "muharrir::command: command pushed (no apply) desc=\"a \\\"name\\\"\"");
+    make(&c, &good_ops);
+    fine(muharrir_command_history_execute(&h, &c, 0), "execute");
+    event(SK_DEBUG, "muharrir::command: command executed desc=\"a \\\"name\\\"\"");
+    fine(muharrir_command_history_undo(&h, 0, 0), "undo");
+    event(SK_DEBUG, "muharrir::command: undoing desc=\"a \\\"name\\\"\"");
+    fine(muharrir_command_history_redo(&h, 0, 0), "redo");
+    event(SK_DEBUG, "muharrir::command: redoing desc=\"a \\\"name\\\"\"");
+    muharrir_command_history_clear(&h);
+    event(SK_DEBUG, "muharrir::command: command history cleared");
+    pair(&c, &good_ops, &good_ops);
+    fine(muharrir_command_apply(&c, 0), "apply");
+    event(SK_DEBUG, "muharrir::command: compound applied count=2 desc=pair");
+    fine(muharrir_command_reverse(&c, 0), "reverse");
+    event(SK_DEBUG, "muharrir::command: compound reversed count=2 desc=pair");
+    muharrir_command_drop(&c);
+    pair(&c, &good_ops, &bad_apply);
+    assert_eq(muharrir_command_apply(&c, 0), BAD, "apply");
+    event(SK_ERROR, "muharrir::command: compound apply failed, rolling back failed_at=1 total=2");
+    muharrir_command_drop(&c);
+    pair(&c, &bad_reverse, &bad_apply);
+    assert_eq(muharrir_command_apply(&c, 0), BAD, "apply");
+    event(SK_ERROR, "muharrir::command: rollback failed during compound apply rollback_err=2001");
+    muharrir_command_drop(&c);
+    pair(&c, &bad_reverse, &good_ops);
+    assert_eq(muharrir_command_reverse(&c, 0), BAD, "reverse");
+    event(SK_ERROR, "muharrir::command: compound reverse failed, re-applying failed_at=0 total=2");
+    muharrir_command_drop(&c);
+    ops(&good_ops, &breaks, &works);
+    pair(&c, &bad_reverse, &good_ops);
+    assert_eq(muharrir_command_reverse(&c, 0), BAD, "reverse");
+    event(SK_ERROR, "muharrir::command: re-apply failed during compound reverse restore_err=2001");
+    return muharrir_command_drop(&c);
+}
+
+fn test_dirty(): i64 {
+    test_group("muharrir::dirty");
+    var d: MuharrirDirtyState;
+    muharrir_dirty_init(&d);
+    muharrir_dirty_mark(&d);
+    event(SK_TRACE, "muharrir::dirty: marked dirty generation=1");
+    muharrir_dirty_mark_clean(&d);
+    event(SK_DEBUG, "muharrir::dirty: marked clean save_point=1");
+    muharrir_dirty_reset(&d);
+    return event(SK_DEBUG, "muharrir::dirty: dirty state reset");
+}
+
+fn test_expr(): i64 {
+    test_group("muharrir::expr");
+    var v = 0;
+    fine(muharrir_eval_f64("  1+1 ", &v, 0), "eval");
+    event(SK_TRACE, "muharrir::expr: expression evaluated expr=\"1+1\" ok=true");
+    muharrir_eval_f64("1/0", &v, 0);
+    return event(SK_TRACE, "muharrir::expr: expression evaluated expr=\"1/0\" ok=false");
+}
+
+fn in_a_ring(ctx, id, out): i64 {
+    store64(out, 3 - id);
+    return 1;
+}
+fn chain(ctx, id, out): i64 {
+    store64(out, id - 1);
+    return id > 0;
+}
+fn node_name(ctx, id): Str { return _muharrir_empty(); }
+
+fn test_hierarchy(): i64 {
+    test_group("muharrir::hierarchy");
+    var h: MuharrirHierarchy;
+    muharrir_hierarchy_init(&h);
+    var ids: i64[600];
+    var i = 0;
+    while (i < 600) {
+        ids[i] = i;
+        i = i + 1;
+    }
+    seen = 0;
+    fine(muharrir_hierarchy_build(&h, &ids, 3, &chain, &node_name, 0), "build");
+    event(SK_DEBUG, "muharrir::hierarchy: hierarchy built roots=1 total=3");
+    assert_eq(seen, 1, "nothing to repair");
+    fine(muharrir_hierarchy_build(&h, &ids + 8, 2, &in_a_ring, &node_name, 0), "build");
+    assert_eq(seen, 3, "a repair, and the tree");
+    sakshi_set_level(SK_WARN);
+    fine(muharrir_hierarchy_build(&h, &ids + 8, 2, &in_a_ring, &node_name, 0), "build");
+    assert_eq(seen, 4, "a debug event is not for this level");
+    event(SK_WARN, "muharrir::hierarchy: malformed hierarchy repaired cycles=1 clamped=0");
+    fine(muharrir_hierarchy_build(&h, &ids, 600, &chain, &node_name, 0), "build");
+    event(SK_WARN, "muharrir::hierarchy: malformed hierarchy repaired cycles=0 clamped=88");
+    sakshi_set_level(SK_TRACE);
+    return muharrir_hierarchy_drop(&h);
+}
+
+fn test_notification(): i64 {
+    test_group("muharrir::notification");
+    var s: MuharrirToasts;
+    muharrir_toasts_init(&s);
+    fine(muharrir_toasts_push(&s, "saved \"it\"", MUHARRIR_SEVERITY_WARNING), "push");
+    event(SK_DEBUG, "muharrir::notification: toast pushed severity=warning msg=saved \"it\"");
+    seen = 0;
+    muharrir_toasts_gc(&s);
+    assert_eq(seen, 0, "nothing was removed");
+    muharrir_toasts_gc_at(&s, clock_now_ns() + 9000000000);
+    event(SK_TRACE, "muharrir::notification: toasts gc removed=1 remaining=0");
+    muharrir_toasts_clear(&s);
+    event(SK_DEBUG, "muharrir::notification: toasts cleared");
+    muharrir_toasts_drop(&s);
+    var l: MuharrirNotificationLog;
+    muharrir_notification_log_init(&l);
+    fine(muharrir_notification_log_push(&l, "m", MUHARRIR_SEVERITY_ERROR, "export"), "push");
+    event(SK_DEBUG, "muharrir::notification: notification logged seq=0 severity=error source=export");
+    muharrir_notification_log_clear(&l);
+    event(SK_DEBUG, "muharrir::notification: notification log cleared");
+    return muharrir_notification_log_drop(&l);
+}
+
+fn no_prefs(p, text: Str, err: *MuharrirError): i64 { return muharrir_error_set(err, MUHARRIR_ERR_JSON, "bad"); }
+fn some_prefs(p, text: Str, err: *MuharrirError): i64 { return MUHARRIR_ERR_NONE; }
+fn default_prefs(p): i64 { return 0; }
+fn write_prefs(p, out: *MuharrirBuf): i64 { return _muharrir_buf_cstr(out, "{}"); }
+
+# The event "<what> path=<name><rest>".
+fn path_event(level, what: cstring, name: cstring, rest: cstring): i64 {
+    var want: MuharrirBuf;
+    muharrir_buf_init(&want);
+    fine(_muharrir_buf_cstr(&want, "muharrir::prefs: ") | _muharrir_buf_cstr(&want, what)
+      | _muharrir_buf_cstr(&want, " path=") | _muharrir_buf_cstr(&want, name) | _muharrir_buf_cstr(&want, rest)
+      | _muharrir_buf_append(&want, "\0", 1, 1), what);
+    event(level, want.ptr);
+    return muharrir_buf_drop(&want);
+}
+
+fn test_prefs(): i64 {
+    test_group("muharrir::prefs");
+    var name = test_scratch("muharrir_logging");
+    var path: Str = str_from(name);
+    muharrir_prefs_load_or_default(path, 0, &some_prefs, &default_prefs, 0);
+    path_event(SK_DEBUG, "no preferences file, using defaults", name, "");
+    fine(muharrir_prefs_save(path, 0, &write_prefs, 0), "save");
+    path_event(SK_DEBUG, "preferences saved", name, "");
+    fine(muharrir_prefs_load(path, 0, &some_prefs, 0), "load");
+    path_event(SK_DEBUG, "preferences loaded", name, "");
+    muharrir_prefs_load_or_default(path, 0, &no_prefs, &default_prefs, 0);
+    path_event(SK_WARN, "preferences unreadable, using defaults", name, " error=json error: bad");
+    return assert_eq(xunlink(name), 0, "the file is gone");
+}
+
+fn test_recent(): i64 {
+    test_group("muharrir::recent");
+    var r: MuharrirRecentFiles;
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    muharrir_recent_init(&r);
+    fine(muharrir_recent_add(&r, "no/such/file"), "add");
+    event(SK_DEBUG, "muharrir::recent: recent file added count=1");
+    muharrir_recent_prune_missing(&r);
+    event(SK_DEBUG, "muharrir::recent: pruned missing recent files removed=1");
+    seen = 0;
+    muharrir_recent_remove(&r, "x");
+    muharrir_recent_prune_missing(&r);
+    assert_eq(seen, 0, "nothing to remove");
+    fine(muharrir_recent_add(&r, "\xff"), "add");
+    fine(muharrir_recent_to_json(&r, &out), "to_json");
+    event(SK_WARN, "muharrir::recent: non-UTF-8 recent files not persisted skipped=1");
+    muharrir_recent_remove(&r, "\xff");
+    event(SK_DEBUG, "muharrir::recent: recent file removed count=0");
+    muharrir_recent_clear(&r);
+    event(SK_DEBUG, "muharrir::recent: recent files cleared");
+    muharrir_recent_drop(&r);
+    return muharrir_buf_drop(&out);
+}
+
+fn test_selection(): i64 {
+    test_group("muharrir::selection");
+    var s: MuharrirSelection;
+    muharrir_selection_init(&s, 0);
+    fine(muharrir_selection_select(&s, 4), "select");
+    event(SK_DEBUG, "muharrir::selection: selection replaced count=1");
+    fine(muharrir_selection_toggle(&s, 5), "toggle");
+    event(SK_DEBUG, "muharrir::selection: selection toggled count=2");
+    fine(muharrir_selection_add(&s, 6), "add");
+    event(SK_DEBUG, "muharrir::selection: selection add count=3");
+    muharrir_selection_remove(&s, 6);
+    event(SK_DEBUG, "muharrir::selection: selection remove count=2");
+    var two: i64[2];
+    two[0] = 1;
+    two[1] = 1;
+    fine(muharrir_selection_select_many(&s, &two, 2), "select_many");
+    event(SK_DEBUG, "muharrir::selection: selection set count=1");
+    muharrir_selection_clear(&s);
+    event(SK_DEBUG, "muharrir::selection: selection cleared");
+    muharrir_selection_drop(&s);
+    var p: MuharrirPanelStates;
+    muharrir_panels_init(&p);
+    fine(muharrir_panels_register(&p, "log", 1), "register");
+    event(SK_DEBUG, "muharrir::selection: panel registered panel=\"log\" visible=true");
+    muharrir_panels_set_visible(&p, "log", 0);
+    event(SK_DEBUG, "muharrir::selection: panel visibility changed panel=\"log\" visible=false");
+    muharrir_panels_set_visible(&p, "x", 0);
+    event(SK_WARN, "muharrir::selection: set_visible called on unregistered panel panel=\"x\"");
+    muharrir_panels_toggle(&p, "log");
+    event(SK_DEBUG, "muharrir::selection: panel toggled panel=\"log\" visible=true");
+    muharrir_panels_show_all(&p);
+    event(SK_DEBUG, "muharrir::selection: all panels shown");
+    muharrir_panels_hide_all(&p);
+    event(SK_DEBUG, "muharrir::selection: all panels hidden");
+    return muharrir_panels_drop(&p);
+}
+
+fn main(): i64 {
+    begin();
+    assert_eq(sakshi_set_emit_hook(&on_event), 0, "the suite's own hook");
+    sakshi_set_level(SK_TRACE);
+    test_command();
+    test_dirty();
+    test_expr();
+    test_hierarchy();
+    test_notification();
+    test_prefs();
+    test_recent();
+    test_selection();
+    sakshi_clear_emit_hook();
+    sakshi_set_level(SK_ERROR);
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

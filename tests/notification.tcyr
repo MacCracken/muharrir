@@ -1,0 +1,301 @@
+# notification.tcyr — the toasts and the log of 0.24.0's `notification`: its 20 tests, the exact progress, and the JSON.
+
+include "tests/core.cyr"
+
+const SECOND = 1000000000;
+
+fn test_severity(): i64 {
+    test_group("severity_default_durations, severity_display");
+    assert_eq(muharrir_severity_default_duration(MUHARRIR_SEVERITY_INFO), 3 * SECOND, "info");
+    assert_eq(muharrir_severity_default_duration(MUHARRIR_SEVERITY_WARNING), 5 * SECOND, "warning");
+    assert_eq(muharrir_severity_default_duration(MUHARRIR_SEVERITY_ERROR), 8 * SECOND, "error");
+    assert_streq(muharrir_severity_name(MUHARRIR_SEVERITY_INFO), "info", "info");
+    assert_streq(muharrir_severity_name(MUHARRIR_SEVERITY_WARNING), "warning", "warning");
+    return assert_streq(muharrir_severity_name(MUHARRIR_SEVERITY_ERROR), "error", "error");
+}
+
+# Checks the progress's bits after `elapsed` of `duration` nanoseconds.
+fn progress(elapsed, duration, want, what): i64 {
+    var t: MuharrirToast;
+    fine(muharrir_toast_init_with(&t, "x", MUHARRIR_SEVERITY_INFO, duration), what);
+    var got: f64 = muharrir_toast_progress_at(&t, t.created + elapsed);
+    assert_eq(bits(got), want, what);
+    return muharrir_toast_drop(&t);
+}
+
+fn test_toast(): i64 {
+    var t: MuharrirToast;
+    test_group("toast_new, toast_remaining");
+    fine(muharrir_toast_init(&t, "hello", MUHARRIR_SEVERITY_ERROR), "init");
+    says(muharrir_toast_message(&t), "hello", "message");
+    assert_eq(muharrir_toast_severity(&t), MUHARRIR_SEVERITY_ERROR, "severity");
+    assert_eq(muharrir_toast_duration(&t), 8 * SECOND, "duration");
+    assert_eq(muharrir_toast_is_expired(&t), 0, "not over");
+    var now: f64 = muharrir_toast_progress(&t);
+    assert(now >= 0.0 && now < 0.1, "just begun");
+    assert(muharrir_toast_remaining(&t) <= 8 * SECOND && muharrir_toast_remaining(&t) > 7 * SECOND,
+      "nearly all is left");
+    assert_eq(muharrir_toast_remaining_at(&t, t.created), 8 * SECOND, "all of it at the start");
+    assert_eq(muharrir_toast_remaining_at(&t, t.created + 8 * SECOND - 1), 1, "a nanosecond before the end");
+    assert_eq(muharrir_toast_is_expired_at(&t, t.created + 8 * SECOND - 1), 0, "is not the end");
+    assert_eq(muharrir_toast_is_expired_at(&t, t.created + 8 * SECOND), 1, "the end");
+    assert_eq(muharrir_toast_remaining_at(&t, t.created + 9 * SECOND), 0, "nothing is left after it");
+    assert_eq(muharrir_toast_remaining_at(&t, t.created - 5), 8 * SECOND, "a clock before the start");
+    muharrir_toast_drop(&t);
+
+    test_group("toast_with_custom_duration, toast_zero_duration_progress");
+    fine(muharrir_toast_init_with(&t, "fast", MUHARRIR_SEVERITY_WARNING, 1000000), "init");
+    assert_eq(muharrir_toast_duration(&t), 1000000, "a millisecond");
+    sleep_ms(2);
+    assert_eq(muharrir_toast_is_expired(&t), 1, "over");
+    assert_eq(bits(muharrir_toast_progress(&t)), 0x3FF0000000000000, "1.0");
+    muharrir_toast_drop(&t);
+    progress(0, 0, 0x3FF0000000000000, "no duration at all is 1.0");
+    fine(muharrir_toast_init_with(&t, "instant", MUHARRIR_SEVERITY_INFO, 0), "init");
+    assert_eq(muharrir_toast_is_expired(&t), 1, "and over at once");
+    muharrir_toast_drop(&t);
+    fine(muharrir_toast_init_with(&t, "before", MUHARRIR_SEVERITY_INFO, -5), "init");
+    assert_eq(muharrir_toast_duration(&t), 0, "a duration below 0 is none");
+    return muharrir_toast_drop(&t);
+}
+
+# The values are exact quotients rounded with a pencil: 1/3 and 2/3 repeat 0101… and 1010… for ever; 1/10 is
+# 1.1001 1001… · 2^−4; and a quotient whose 54th bit is the last 1 is a tie.
+fn test_progress(): i64 {
+    test_group("progress is the exact quotient, rounded once");
+    progress(0, 3 * SECOND, 0, "0");
+    progress(SECOND, 3 * SECOND, 0x3FD5555555555555, "1/3");
+    progress(2 * SECOND, 3 * SECOND, 0x3FE5555555555555, "2/3");
+    progress(SECOND / 2, 5 * SECOND, 0x3FB999999999999A, "1/10");
+    progress(4 * SECOND, 8 * SECOND, 0x3FE0000000000000, "1/2");
+    progress(1, 8 * SECOND, 0x3DE12E0BE826D695, "a nanosecond of 8 s: 1.25e-10");
+    progress(8 * SECOND, 8 * SECOND, 0x3FF0000000000000, "1");
+    progress(9 * SECOND, 8 * SECOND, 0x3FF0000000000000, "never more");
+    progress((1 << 53) - 1, 1 << 53, 0x3FEFFFFFFFFFFFFF, "1 less 2^-53, which an f64 holds");
+    progress((1 << 54) - 1, 1 << 54, 0x3FF0000000000000, "1 less 2^-54, a tie, goes to the even 1");
+    progress((1 << 54) - 3, 1 << 54, 0x3FEFFFFFFFFFFFFE, "1 less 3·2^-54, a tie, to the even one below");
+    progress((1 << 54) + 1, 1 << 55, 0x3FE0000000000000, "1/2 and 2^-55, below a tie");
+    progress((1 << 54) + 2, 1 << 55, 0x3FE0000000000000, "1/2 and 2^-54, a tie, down");
+    progress((1 << 54) + 3, 1 << 55, 0x3FE0000000000001, "1/2 and 3·2^-55, above it, up");
+    return progress((1 << 54) + 6, 1 << 55, 0x3FE0000000000002, "1/2 and 3·2^-54, a tie, up");
+}
+
+fn test_toasts(): i64 {
+    var s: MuharrirToasts;
+    test_group("toasts_push_and_len, toasts_clear");
+    muharrir_toasts_init(&s);
+    assert_eq(muharrir_toasts_is_empty(&s), 1, "none at first");
+    fine(muharrir_toasts_push(&s, "a", MUHARRIR_SEVERITY_INFO), "push");
+    fine(muharrir_toasts_push(&s, "b", MUHARRIR_SEVERITY_WARNING), "push");
+    assert_eq(muharrir_toasts_len(&s), 2, "two");
+    says(muharrir_toast_message(muharrir_toasts_at(&s, 0)), "a", "the oldest first");
+    muharrir_toasts_clear(&s);
+    assert_eq(muharrir_toasts_is_empty(&s), 1, "cleared");
+
+    test_group("toasts_gc_removes_expired");
+    var t: MuharrirToast;
+    fine(muharrir_toast_init_with(&t, "fast", MUHARRIR_SEVERITY_INFO, 1000000), "init");
+    fine(muharrir_toasts_push_toast(&s, &t), "push_toast");
+    fine(muharrir_toasts_push(&s, "slow", MUHARRIR_SEVERITY_ERROR), "push");
+    sleep_ms(2);
+    muharrir_toasts_gc(&s);
+    assert_eq(muharrir_toasts_len(&s), 1, "one is over");
+    says(muharrir_toast_message(muharrir_toasts_at(&s, 0)), "slow", "the other stays");
+    muharrir_toasts_clear(&s);
+
+    test_group("gc at one instant keeps the order");
+    var i = 0;
+    var start = clock_now_ns();
+    while (i < 10) {
+        fine(muharrir_toast_init_with(&t, "x", MUHARRIR_SEVERITY_INFO, (1 + i % 3) * SECOND), "init");
+        t.created = start + i;
+        fine(muharrir_toasts_push_toast(&s, &t), "push_toast");
+        i = i + 1;
+    }
+    muharrir_toasts_gc_at(&s, start + SECOND + 100);
+    assert_eq(muharrir_toasts_len(&s), 6, "four of one second are over");
+    i = 1;
+    while (i < 6) {
+        var a: *MuharrirToast = muharrir_toasts_at(&s, i - 1);
+        var b: *MuharrirToast = muharrir_toasts_at(&s, i);
+        assert_lt(a.created, b.created, "in their order");
+        i = i + 1;
+    }
+    return muharrir_toasts_drop(&s);
+}
+
+fn push(l: *MuharrirNotificationLog, message: Str, severity, source: Str): i64 {
+    return fine(muharrir_notification_log_push(l, message, severity, source), "push");
+}
+
+fn test_log(): i64 {
+    var l: MuharrirNotificationLog;
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    test_group("log_default, log_push_and_query, log_sequence_numbers_monotonic, log_push_owned_source");
+    muharrir_notification_log_init(&l);
+    assert_eq(muharrir_notification_log_max_entries(&l), 512, "the cap");
+    assert_eq(muharrir_notification_log_is_empty(&l), 1, "empty at first");
+    push(&l, "save ok", MUHARRIR_SEVERITY_INFO, "history");
+    push(&l, "low mem", MUHARRIR_SEVERITY_WARNING, "hw");
+    push(&l, "crash", MUHARRIR_SEVERITY_ERROR, "export");
+    push(&l, "undo", MUHARRIR_SEVERITY_INFO, "history");
+    assert_eq(muharrir_notification_log_len(&l), 4, "four");
+    var i = 0;
+    while (i < 4) {
+        assert_eq(muharrir_notification_seq(muharrir_notification_log_at(&l, i)), i, "numbered in order");
+        i = i + 1;
+    }
+    says(muharrir_notification_source(muharrir_notification_log_at(&l, 1)), "hw", "its source");
+
+    test_group("log_by_severity, log_by_source");
+    fine(muharrir_notification_log_by_severity(&l, MUHARRIR_SEVERITY_INFO, &out), "by_severity");
+    assert_eq(out.len, 2, "two are info");
+    says(muharrir_notification_message(_muharrir_buf_at(&out, 1)), "undo", "the newer one");
+    fine(muharrir_notification_log_by_severity(&l, MUHARRIR_SEVERITY_ERROR, &out), "by_severity");
+    assert_eq(out.len, 1, "one is an error");
+    fine(muharrir_notification_log_by_source(&l, "history", &out), "by_source");
+    assert_eq(out.len, 2, "two are history's");
+    fine(muharrir_notification_log_by_source(&l, "histor", &out), "by_source");
+    assert_eq(out.len, 0, "a source is a whole name");
+
+    test_group("log_clear");
+    muharrir_notification_log_clear(&l);
+    assert_eq(muharrir_notification_log_is_empty(&l), 1, "cleared");
+    push(&l, "next", MUHARRIR_SEVERITY_INFO, "x");
+    assert_eq(muharrir_notification_seq(muharrir_notification_log_at(&l, 0)), 4, "the numbers go on");
+    muharrir_notification_log_drop(&l);
+
+    test_group("log_max_entries_eviction");
+    muharrir_notification_log_init_with(&l, 3);
+    i = 0;
+    while (i < 1000) {
+        out.len = 0;
+        fine(_muharrir_buf_cstr(&out, "msg ") | _muharrir_buf_int(&out, i), "a message");
+        push(&l, muharrir_buf_str(&out), MUHARRIR_SEVERITY_INFO, "test");
+        i = i + 1;
+    }
+    assert_eq(muharrir_notification_log_len(&l), 3, "three stay");
+    assert_eq(muharrir_notification_log_max_entries(&l), 3, "the cap");
+    says(muharrir_notification_message(muharrir_notification_log_at(&l, 0)), "msg 997", "the oldest left");
+    says(muharrir_notification_message(muharrir_notification_log_at(&l, 2)), "msg 999", "the newest is last");
+    muharrir_notification_log_drop(&l);
+
+    test_group("log_zero_cap_keeps_nothing, log_unlimited_cap_does_not_preallocate");
+    muharrir_notification_log_init_with(&l, 0);
+    push(&l, "a", MUHARRIR_SEVERITY_INFO, "test");
+    push(&l, "b", MUHARRIR_SEVERITY_INFO, "test");
+    assert_eq(muharrir_notification_log_is_empty(&l), 1, "nothing is kept");
+    assert_eq(l.next_seq, 2, "but counted");
+    muharrir_notification_log_drop(&l);
+    muharrir_notification_log_init_with(&l, -1);
+    push(&l, "a", MUHARRIR_SEVERITY_INFO, "test");
+    assert_eq(muharrir_notification_log_len(&l), 1, "usize::MAX is no cap");
+    assert_eq(muharrir_notification_log_max_entries(&l), -1, "and stays so");
+    muharrir_notification_log_drop(&l);
+    return muharrir_buf_drop(&out);
+}
+
+fn test_json(): i64 {
+    test_group("notification_serde_roundtrip");
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    var n: MuharrirNotification;
+    var text: cstring = "{\"message\":\"a \\\"quoted\\\" line\\n\","
+        + "\"severity\":\"Warning\",\"source\":\"history\",\"seq\":42}";
+    muharrir_notification_init(&n);
+    fine(muharrir_notification_from_json(&n, str_from(text), 0), "from_json");
+    says(muharrir_notification_message(&n), "a \"quoted\" line\n", "message");
+    assert_eq(muharrir_notification_severity(&n), MUHARRIR_SEVERITY_WARNING, "severity");
+    says(muharrir_notification_source(&n), "history", "source");
+    assert_eq(muharrir_notification_seq(&n), 42, "seq");
+    fine(muharrir_notification_to_json(&n, &out), "to_json");
+    wrote(&out, text, "written again");
+    n.seq = -1;
+    n.severity = MUHARRIR_SEVERITY_ERROR;
+    fine(muharrir_notification_to_json(&n, &out), "to_json");
+    wrote(&out, "{\"message\":\"a \\\"quoted\\\" line\\n\",\"severity\":\"Error\",\"source\":\"history\","
+      + "\"seq\":18446744073709551615}", "a number is unsigned");
+    muharrir_notification_drop(&n);
+
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    muharrir_notification_from_json(&n, "{\"message\":\"a\",\"severity\":\"warning\",\"source\":\"b\",\"seq\":1}",
+      &err);
+    fails(&err, MUHARRIR_ERR_JSON, "json error: severity: not one of its names", "a severity in small letters");
+    muharrir_notification_from_json(&n, "{\"message\":\"a\",\"severity\":\"Info\",\"seq\":1}", &err);
+    fails(&err, MUHARRIR_ERR_JSON, "json error: source: missing", "no source");
+    muharrir_notification_from_json(&n, "{\"message\":1,\"severity\":\"Info\",\"source\":\"b\",\"seq\":1}", &err);
+    fails(&err, MUHARRIR_ERR_JSON, "json error: message: expected a string", "a message that is a number");
+
+    test_group("a notification that is read over another");
+    var live = fl_live_count();
+    fine(muharrir_notification_from_json(&n, "{\"message\":\"a\",\"severity\":\"Info\",\"source\":\"b\",\"seq\":1}",
+        0), "a");
+    var refused = 0;
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 20) {
+        says(muharrir_notification_message(&n), "a", "the old message stays");
+        says(muharrir_notification_source(&n), "b", "and the old source");
+        fl_fail_after(refused);
+        e = muharrir_notification_from_json(&n, "{\"message\":\"c\",\"severity\":\"Info\",\"source\":\"d\",\"seq\":2}",
+          0);
+        fl_fail_after(-1);
+        refused = refused + 1;
+    }
+    fine(e, "read once there is enough");
+    assert_gt(refused, 2, "after refusals");
+    says(muharrir_notification_message(&n), "c", "the new message");
+    says(muharrir_notification_source(&n), "d", "and the new source");
+    muharrir_notification_drop(&n);
+    assert_eq(fl_live_count(), live, "nothing is left");
+    return muharrir_buf_drop(&out);
+}
+
+fn test_no_memory(): i64 {
+    test_group("without memory");
+    var l: MuharrirNotificationLog;
+    muharrir_notification_log_init(&l);
+    var refused = 0;
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 10) {
+        assert_eq(muharrir_notification_log_len(&l), 0, "nothing is half there");
+        fl_fail_after(refused);
+        e = muharrir_notification_log_push(&l, "message", MUHARRIR_SEVERITY_INFO, "source");
+        fl_fail_after(-1);
+        refused = refused + 1;
+    }
+    fine(e, "push once there is enough");
+    assert_eq(refused, 4, "after three refusals");
+    assert_eq(muharrir_notification_seq(muharrir_notification_log_at(&l, 0)), 0, "a refused push has no number");
+    muharrir_notification_log_drop(&l);
+
+    var s: MuharrirToasts;
+    muharrir_toasts_init(&s);
+    refused = 0;
+    e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 10) {
+        assert_eq(muharrir_toasts_len(&s), 0, "nothing is half there");
+        fl_fail_after(refused);
+        e = muharrir_toasts_push(&s, "message", MUHARRIR_SEVERITY_INFO);
+        fl_fail_after(-1);
+        refused = refused + 1;
+    }
+    fine(e, "push once there is enough");
+    assert_eq(refused, 3, "after two refusals");
+    return muharrir_toasts_drop(&s);
+}
+
+fn main(): i64 {
+    begin();
+    test_severity();
+    test_toast();
+    test_progress();
+    test_toasts();
+    test_log();
+    test_json();
+    test_no_memory();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

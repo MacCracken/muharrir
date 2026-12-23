@@ -1,0 +1,345 @@
+# owned.cyr — owned memory: what stands in for Rust's `String` and `Vec`, and scratch memory given back all at once.
+#
+# A MuharrirBuf holds bytes or records on the freelist (lib/freelist.cyr), whose blocks are freed one by one; the code
+# that owns it knows the element size and passes it. A refused allocation is MUHARRIR_ERR_OUT_OF_MEMORY with the buffer
+# as it was, where Rust aborts the process. A MuharrirText is an owned string whose first two words are a `Str`'s, so
+# its address is one.
+
+# `ptr` is 0 while nothing is allocated; `len` counts elements and `cap` the bytes of the block. A zeroed record is an
+# empty buffer.
+struct MuharrirBuf { ptr; len; cap; }
+
+# The most bytes one buffer may hold: small enough that no size computed here overflows.
+const _MUHARRIR_BUF_MAX = 1099511627776;
+
+# Makes `b` empty. It frees nothing: use it on a new record, and muharrir_buf_drop on one that holds memory.
+fn muharrir_buf_init(b: *MuharrirBuf): i64 {
+    b.ptr = 0;
+    b.len = 0;
+    b.cap = 0;
+    return MUHARRIR_ERR_NONE;
+}
+
+# Frees what `b` holds and leaves it empty.
+fn muharrir_buf_drop(b: *MuharrirBuf): i64 {
+    if (b.ptr != 0) { fl_free(b.ptr); }
+    return muharrir_buf_init(b);
+}
+
+# Room in `b` for `need` elements of `esize` bytes.
+#must_use
+fn _muharrir_buf_reserve(b: *MuharrirBuf, need, esize): i64 {
+    if (need > _MUHARRIR_BUF_MAX / esize) { return MUHARRIR_ERR_OUT_OF_MEMORY; }
+    if (need * esize <= b.cap) { return MUHARRIR_ERR_NONE; }
+    var cap = 2 * b.cap;
+    if (cap < 32) { cap = 32; }
+    if (cap < need * esize) { cap = need * esize; }
+    var p = fl_alloc(cap);
+    if (p == 0) { return MUHARRIR_ERR_OUT_OF_MEMORY; }
+    if (b.len > 0) { memcpy(p, b.ptr, b.len * esize); }
+    if (b.ptr != 0) { fl_free(b.ptr); }
+    b.ptr = p;
+    b.cap = cap;
+    return MUHARRIR_ERR_NONE;
+}
+
+# Appends the `n` elements of `esize` bytes at `src`, which must not lie in `b` itself: growing frees the old block.
+#must_use
+fn _muharrir_buf_append(b: *MuharrirBuf, src, n, esize): i64 {
+    if (n <= 0) { return MUHARRIR_ERR_NONE; }
+    if (n > _MUHARRIR_BUF_MAX) { return MUHARRIR_ERR_OUT_OF_MEMORY; }
+    var e = _muharrir_buf_reserve(b, b.len + n, esize);
+    if (e != MUHARRIR_ERR_NONE) { return e; }
+    memcpy(b.ptr + b.len * esize, src, n * esize);
+    b.len = b.len + n;
+    return MUHARRIR_ERR_NONE;
+}
+
+# Appends the word `w` to a buffer of words.
+#must_use
+fn _muharrir_buf_push(b: *MuharrirBuf, w): i64 {
+    var e = _muharrir_buf_reserve(b, b.len + 1, 8);
+    if (e != MUHARRIR_ERR_NONE) { return e; }
+    store64(b.ptr + 8 * b.len, w);
+    b.len = b.len + 1;
+    return MUHARRIR_ERR_NONE;
+}
+
+# Word `i` of a buffer of words.
+#must_use
+fn _muharrir_buf_at(b: *MuharrirBuf, i): i64 { return load64(b.ptr + 8 * i); }
+
+# Takes element `i` of `esize` bytes out of `b`, the later ones moving down.
+fn _muharrir_buf_remove(b: *MuharrirBuf, i, esize): i64 {
+    var at = b.ptr + i * esize;
+    var after = b.len - i - 1;
+    if (after > 0) { memmove(at, at + esize, after * esize); }
+    b.len = b.len - 1;
+    return 0;
+}
+
+# ── text ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the bytes of `s`.
+#must_use
+fn muharrir_buf_put(b: *MuharrirBuf, s: Str): i64 { return _muharrir_buf_append(b, str_data(s), str_len(s), 1); }
+
+# Appends the C string `s`, without its NUL.
+#must_use
+fn _muharrir_buf_cstr(b: *MuharrirBuf, s: cstring): i64 { return _muharrir_buf_append(b, s, strlen(s), 1); }
+
+# Appends the integer n, a minus sign before a negative one.
+#must_use
+fn _muharrir_buf_int(b: *MuharrirBuf, n): i64 {
+    var text[24];
+    return _muharrir_buf_append(b, &text, fmt_int_buf(n, &text), 1);
+}
+
+# Appends the 64 bits of n as an unsigned integer, as Rust writes a u64.
+#must_use
+fn _muharrir_buf_u64(b: *MuharrirBuf, n): i64 {
+    if (n >= 0) { return _muharrir_buf_int(b, n); }
+    var q = (n >> 1) / 5;                         # n/10 of an unsigned n past 2^63
+    return _muharrir_buf_int(b, q) | _muharrir_buf_int(b, n - q * 10);
+}
+
+# The text in `b` as a `Str`: its first two words. It lasts until `b` changes.
+#must_use
+fn muharrir_buf_str(b: *MuharrirBuf): Str {
+    var p = b;
+    return p;
+}
+
+# An owned string; its address is a `Str`. A zeroed record is the empty string.
+struct MuharrirText { data; len; }
+
+# Makes `t`, which holds nothing yet, a copy of `s`.
+#must_use
+fn _muharrir_text_set(t: *MuharrirText, s: Str): i64 {
+    var n = str_len(s);
+    t.data = 0;
+    t.len = 0;
+    if (n == 0) { return MUHARRIR_ERR_NONE; }
+    if (n < 0 || n > _MUHARRIR_BUF_MAX) { return MUHARRIR_ERR_OUT_OF_MEMORY; }
+    var p = fl_alloc(n + 1);
+    if (p == 0) { return MUHARRIR_ERR_OUT_OF_MEMORY; }
+    memcpy(p, str_data(s), n);
+    store8(p + n, 0);                             # so that a path may be handed to the system as it is
+    t.data = p;
+    t.len = n;
+    return MUHARRIR_ERR_NONE;
+}
+
+# Frees what `t` holds and makes it the empty string.
+fn _muharrir_text_drop(t: *MuharrirText): i64 {
+    if (t.data != 0) { fl_free(t.data); }
+    t.data = 0;
+    t.len = 0;
+    return 0;
+}
+
+# The text at the address `t` as a `Str`.
+#must_use
+fn _muharrir_text_str(t): Str { return t; }
+
+# The text as a C string: its bytes, which a NUL follows.
+#must_use
+fn _muharrir_text_cstr(t: *MuharrirText): cstring {
+    if (t.len == 0) { return ""; }
+    return t.data;
+}
+
+# The address p as a MuharrirText's.
+#must_use
+fn _muharrir_as_text(p): *MuharrirText { return p; }
+
+# What `Str`s that hold nothing point at.
+var _muharrir_nothing[2];
+
+# The empty string.
+#must_use
+fn _muharrir_empty(): Str { return &_muharrir_nothing; }
+
+# −1, 0 or 1 as the bytes of a sort before, with or after those of b.
+#must_use
+fn _muharrir_str_cmp(a: Str, b: Str): i64 {
+    var p = str_data(a);
+    var q = str_data(b);
+    var n = str_len(a);
+    var m = str_len(b);
+    var i = 0;
+    while (i < n && i < m) {
+        var x = load8(p + i);
+        var y = load8(q + i);
+        if (x < y) { return -1; }
+        if (x > y) { return 1; }
+        i = i + 1;
+    }
+    if (n < m) { return -1; }
+    return n > m;
+}
+
+# ── order ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# 1 when a is below b, both as unsigned words.
+#must_use
+#pure
+fn _muharrir_below(a, b): i64 { return (a ^ 0x8000000000000000) < (b ^ 0x8000000000000000); }
+
+# Sorts the `n` words at p by `cmp(a, b)`, which gives a number below, at or above 0; equal ones keep their order. `q`
+# is room for n words. A merge from the bottom up: n·log n calls, whatever the input.
+fn _muharrir_sort(p, q, n, cmp): i64 {
+    var from = p;
+    var to = q;
+    var run = 1;
+    while (run < n) {
+        var at = 0;
+        while (at < n) {
+            var mid = at + run;
+            var end = mid + run;
+            if (mid > n) { mid = n; }
+            if (end > n) { end = n; }
+            _muharrir_merge(from, to, at, mid, end, cmp);
+            at = end;
+        }
+        var t = from;
+        from = to;
+        to = t;
+        run = 2 * run;
+    }
+    if (from != p) { memcpy(p, from, 8 * n); }
+    return 0;
+}
+
+# Merges words `at` to `mid` and `mid` to `end` of `from` into the same places of `to`.
+fn _muharrir_merge(from, to, at, mid, end, cmp): i64 {
+    var i = at;
+    var j = mid;
+    while (at < end) {
+        var left = i < mid;
+        if (left && j < end) { left = fncall2(cmp, load64(from + 8 * i), load64(from + 8 * j)) <= 0; }
+        if (left) {
+            store64(to + 8 * at, load64(from + 8 * i));
+            i = i + 1;
+        } else {
+            store64(to + 8 * at, load64(from + 8 * j));
+            j = j + 1;
+        }
+        at = at + 1;
+    }
+    return 0;
+}
+
+# ── a queue ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# A buffer whose elements leave at the front too, as Rust's VecDeque has it: the first `gone` elements of `b` are dead.
+struct MuharrirQueue { b: MuharrirBuf; gone; }
+
+# The buffer inside `q`.
+#must_use
+fn _muharrir_queue_buf(q: *MuharrirQueue): *MuharrirBuf {
+    var p = q;
+    return p + offsetof(MuharrirQueue, b);
+}
+
+fn _muharrir_queue_init(q: *MuharrirQueue): i64 {
+    q.gone = 0;
+    return muharrir_buf_init(_muharrir_queue_buf(q));
+}
+
+#must_use
+fn _muharrir_queue_len(q: *MuharrirQueue): i64 { return q.b.len - q.gone; }
+
+# Where element `i` of `esize` bytes is.
+#must_use
+fn _muharrir_queue_at(q: *MuharrirQueue, i, esize): i64 { return q.b.ptr + (q.gone + i) * esize; }
+
+# Takes the first element out, once its own memory is freed. The dead ones are moved over when they are half of all, so
+# that each element is moved once or less on average.
+fn _muharrir_queue_shift(q: *MuharrirQueue, esize): i64 {
+    q.gone = q.gone + 1;
+    if (2 * q.gone < q.b.len) { return 0; }
+    var live = _muharrir_queue_len(q);
+    memmove(q.b.ptr, q.b.ptr + q.gone * esize, live * esize);
+    var b: *MuharrirBuf = _muharrir_queue_buf(q);
+    b.len = live;
+    q.gone = 0;
+    return 0;
+}
+
+# ── a region ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Scratch memory given back all at once: blocks of the freelist, handed out in pieces. Its first five words are an
+# Allocator (lib/alloc.cyr's layout), so a region's address is one, for a library that takes its allocator as an
+# argument. `held` is the bytes of its blocks, and `refused` is 1 once an allocation failed.
+struct MuharrirRegion { alloc_fn; realloc_fn; free_fn; reset_fn; state; block; at; end; held; refused; }
+
+# The first block's bytes: the freelist's largest class. Each later one is at least twice the last.
+const _MUHARRIR_REGION_BLOCK = 4096;
+
+# Makes `r` an empty region. It allocates nothing.
+fn _muharrir_region_init(r: *MuharrirRegion): i64 {
+    r.alloc_fn = &_muharrir_region_alloc;
+    r.realloc_fn = &_muharrir_region_realloc;
+    r.free_fn = &_muharrir_region_free;
+    r.reset_fn = &_muharrir_region_drop;
+    r.state = r;
+    r.block = 0;
+    r.at = 0;
+    r.end = 0;
+    r.held = 0;
+    r.refused = 0;
+    return 0;
+}
+
+# `size` bytes of `r`, 8-aligned, or 0 when the freelist refuses another block. Each block starts with the address of
+# the one before it.
+fn _muharrir_region_alloc(r: *MuharrirRegion, size): i64 {
+    if (size <= 0) { return 0; }
+    if (size > _MUHARRIR_BUF_MAX) {
+        r.refused = 1;
+        return 0;
+    }
+    var n = (size + 7) & ~7;
+    if (n > r.end - r.at) {
+        var want = 2 * (r.end - r.block);
+        if (want < _MUHARRIR_REGION_BLOCK) { want = _MUHARRIR_REGION_BLOCK; }
+        if (want < n + 8) { want = n + 8; }
+        var p = fl_alloc(want);
+        if (p == 0) {
+            r.refused = 1;
+            return 0;
+        }
+        store64(p, r.block);
+        r.block = p;
+        r.at = p + 8;
+        r.end = p + want;
+        r.held = r.held + want;
+    }
+    var out = r.at;
+    r.at = out + n;
+    return out;
+}
+
+# A piece of `size` bytes that starts with what `old` held; `old` stays until the region is dropped.
+fn _muharrir_region_realloc(r: *MuharrirRegion, old, old_size, size): i64 {
+    var p = _muharrir_region_alloc(r, size);
+    var n = old_size;
+    if (size < n) { n = size; }
+    if (p != 0 && old != 0 && n > 0) { memcpy(p, old, n); }
+    return p;
+}
+
+# Nothing: a piece is given back with its region.
+fn _muharrir_region_free(r: *MuharrirRegion, p): i64 { return 0; }
+
+# Frees every block of `r` and leaves it empty.
+fn _muharrir_region_drop(r: *MuharrirRegion): i64 {
+    var p = r.block;
+    while (p != 0) {
+        var before = load64(p);
+        fl_free(p);
+        p = before;
+    }
+    return _muharrir_region_init(r);
+}

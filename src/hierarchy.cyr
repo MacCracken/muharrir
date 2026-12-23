@@ -1,0 +1,476 @@
+# hierarchy.cyr — trees of layers, tracks or entities, built from parent links, for a panel (0.24.0's `hierarchy`).
+#
+# A tree is kept as the list a panel shows: every node in depth-first order, each with its depth and the place where
+# its branch ends. The first child of node i is node i + 1, unless i's branch ends there, and the next sibling is where
+# it ends. 0.24.0's `flatten` is therefore the tree itself, and nothing here calls itself, however deep a tree is.
+
+# The most levels a tree built by muharrir_hierarchy_build has. It keeps a program's own recursion over a tree safe when
+# the links are malformed, as in a project file with one enormous chain of parents.
+const MUHARRIR_MAX_DEPTH = 512;
+
+# A node: its id, an unsigned word; its name, which it owns; its depth, 0 for a root; the place of its parent, -1 for a
+# root; and the place just past its branch.
+struct MuharrirNode { id; name: MuharrirText; depth; parent; end; }
+
+# A tree, or several: its nodes in depth-first order.
+struct MuharrirHierarchy { nodes: MuharrirBuf; }
+
+# The nodes' buffer inside `h`.
+#must_use
+fn _muharrir_nodes(h: *MuharrirHierarchy): *MuharrirBuf { return h; }
+
+#must_use
+fn _muharrir_node_name(n: *MuharrirNode): *MuharrirText {
+    var p = n;
+    return p + offsetof(MuharrirNode, name);
+}
+
+# Makes `h` an empty tree. It allocates nothing.
+fn muharrir_hierarchy_init(h: *MuharrirHierarchy): i64 { return muharrir_buf_init(_muharrir_nodes(h)); }
+
+# Frees every node and leaves `h` empty.
+fn muharrir_hierarchy_drop(h: *MuharrirHierarchy): i64 {
+    var i = 0;
+    while (i < h.nodes.len) {
+        _muharrir_text_drop(_muharrir_node_name(muharrir_hierarchy_at(h, i)));
+        i = i + 1;
+    }
+    return muharrir_buf_drop(_muharrir_nodes(h));
+}
+
+# How many nodes there are.
+#must_use
+fn muharrir_hierarchy_len(h: *MuharrirHierarchy): i64 { return h.nodes.len; }
+
+# Node `i`, 0 ≤ i < the length, in depth-first order. It lasts as long as the tree.
+#must_use
+fn muharrir_hierarchy_at(h: *MuharrirHierarchy, i): *MuharrirNode { return h.nodes.ptr + sizeof(MuharrirNode) * i; }
+
+# The caller's number for the node, unsigned.
+#must_use
+fn muharrir_node_id(n: *MuharrirNode): i64 { return n.id; }
+
+# How many nodes are above this one: 0 for a root.
+#must_use
+fn muharrir_node_depth(n: *MuharrirNode): i64 { return n.depth; }
+
+# The name, which is the node's own copy.
+#must_use
+fn muharrir_node_name(n: *MuharrirNode): Str { return _muharrir_text_str(_muharrir_node_name(n)); }
+
+# The first child of node `i`, or the first root for i = -1; -1 when there is none.
+#must_use
+fn muharrir_hierarchy_first(h: *MuharrirHierarchy, i): i64 {
+    var end = h.nodes.len;
+    if (i >= 0) {
+        var n: *MuharrirNode = muharrir_hierarchy_at(h, i);
+        end = n.end;
+    }
+    if (i + 1 < end) { return i + 1; }
+    return -1;
+}
+
+# The place of node `i`'s parent, or -1 for a root.
+#must_use
+fn muharrir_hierarchy_parent(h: *MuharrirHierarchy, i): i64 {
+    var n: *MuharrirNode = muharrir_hierarchy_at(h, i);
+    return n.parent;
+}
+
+# The sibling after node `i`; -1 when it is the last.
+#must_use
+fn muharrir_hierarchy_next(h: *MuharrirHierarchy, i): i64 {
+    var n: *MuharrirNode = muharrir_hierarchy_at(h, i);
+    var end = h.nodes.len;
+    if (n.parent >= 0) {
+        var p: *MuharrirNode = muharrir_hierarchy_at(h, n.parent);
+        end = p.end;
+    }
+    if (n.end < end) { return n.end; }
+    return -1;
+}
+
+# How many children node `i` has, or how many roots there are for i = -1.
+#must_use
+fn muharrir_hierarchy_children(h: *MuharrirHierarchy, i): i64 {
+    var n = 0;
+    var k = muharrir_hierarchy_first(h, i);
+    while (k >= 0) {
+        n = n + 1;
+        k = muharrir_hierarchy_next(h, k);
+    }
+    return n;
+}
+
+# Adds a node to a tree made by hand: the last child of node `parent`, or the last root for -1. The parent must be the
+# last node, or one that the last node is below, since the nodes come in depth-first order; for any other the node
+# becomes a child of its nearest ancestor that is. The name is copied. There is no limit to the depth. Returns
+# MUHARRIR_ERR_OUT_OF_MEMORY, with `h` as it was, if memory is refused.
+#must_use
+fn muharrir_hierarchy_push(h: *MuharrirHierarchy, parent, id, name: Str): i64 {
+    var last = h.nodes.len;
+    if (parent >= last) { parent = last - 1; }
+    var depth = 0;
+    while (parent >= 0) {
+        var p: *MuharrirNode = muharrir_hierarchy_at(h, parent);
+        depth = p.depth + 1;
+        if (p.end == last) { break; }
+        depth = 0;
+        parent = p.parent;
+    }
+    var e = _muharrir_hierarchy_append(h, id, name, depth, parent);
+    while (parent >= 0 && e == MUHARRIR_ERR_NONE) {
+        _muharrir_hierarchy_end(h, parent, last + 1);
+        parent = muharrir_hierarchy_parent(h, parent);
+    }
+    return e;
+}
+
+# Appends a node with a copy of `name`; its branch ends with it until its children come.
+fn _muharrir_hierarchy_append(h: *MuharrirHierarchy, id, name: Str, depth, parent): i64 {
+    var n: MuharrirNode;
+    n.id = id;
+    n.depth = depth;
+    n.parent = parent;
+    n.end = h.nodes.len + 1;
+    var e = _muharrir_text_set(_muharrir_node_name(&n), name);
+    if (e == MUHARRIR_ERR_NONE) { e = _muharrir_buf_append(_muharrir_nodes(h), &n, 1, sizeof(MuharrirNode)); }
+    if (e != MUHARRIR_ERR_NONE) { _muharrir_text_drop(_muharrir_node_name(&n)); }
+    return e;
+}
+
+# Notes that the branch of node `i` ends at `end`.
+fn _muharrir_hierarchy_end(h: *MuharrirHierarchy, i, end): i64 {
+    var n: *MuharrirNode = muharrir_hierarchy_at(h, i);
+    n.end = end;
+    return 0;
+}
+
+# ── building ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The work of one build, arrays of a word for each distinct id, in the order of `ids`: the id, its parent's place,
+# its first child's, its next sibling's, and which walk reached it first; -1 stands for none.
+struct MuharrirLinks { n; id; parent; child; next; seen; }
+
+# Builds the tree of the `n` words at `ids` into `h`, which may hold one: it is freed once the build has succeeded.
+# `get_parent(ctx, id, out)` returns 0 for a root, or puts the parent's id at `out` and returns another number;
+# `get_name(ctx, id)` returns the name, a `Str`, which is copied. Every distinct id is in the tree once, whatever the
+# links are like:
+#   - an id whose parent is not in `ids`, or is itself, is a root;
+#   - an id that comes again is passed over;
+#   - a cycle of parents is broken at its first member in the order of `ids`, which becomes a root with the rest of the
+#     cycle below it;
+#   - what is nested deeper than MUHARRIR_MAX_DEPTH stays, in depth-first order, as siblings on the deepest level.
+# Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `h` as it was, if memory is refused.
+#must_use
+fn muharrir_hierarchy_build(h: *MuharrirHierarchy, ids, n, get_parent, get_name, ctx): i64 {
+    var mem: MuharrirRegion;
+    _muharrir_region_init(&mem);
+    var fresh: MuharrirHierarchy;
+    muharrir_hierarchy_init(&fresh);
+    var l: MuharrirLinks;
+    var e = _muharrir_links_make(&l, &mem, ids, n, get_parent, ctx);
+    var cycles = 0;
+    var clamped = 0;
+    if (e == MUHARRIR_ERR_NONE) {
+        cycles = _muharrir_links_break(&l);
+        e, clamped = _muharrir_links_walk(&l, &mem, &fresh, get_name, ctx);
+    }
+    _muharrir_region_drop(&mem);
+    if (e != MUHARRIR_ERR_NONE) {
+        muharrir_hierarchy_drop(&fresh);
+        return e;
+    }
+    muharrir_hierarchy_drop(h);
+    memcpy(h, &fresh, sizeof(MuharrirHierarchy));
+    #ifdef MUHARRIR_LOGGING
+    if (cycles > 0 || clamped > 0) {
+        _muharrir_event(SK_WARN, "muharrir::hierarchy", "malformed hierarchy repaired", "#cycles", cycles, "#clamped",
+          clamped, 0, 0);
+    }
+    _muharrir_event(SK_DEBUG, "muharrir::hierarchy", "hierarchy built", "#roots", muharrir_hierarchy_children(h, -1),
+      "#total", h.nodes.len, 0, 0);
+    #endif
+    return e;
+}
+
+# Fills `l` from the ids and their parents. Repeated ids and parents are found by sorting, which takes n·log n steps
+# whatever the ids are; a table of hashes would not, for ids chosen against it.
+fn _muharrir_links_make(l: *MuharrirLinks, mem: *MuharrirRegion, ids, n, get_parent, ctx): i64 {
+    if (n < 0 || n > _MUHARRIR_BUF_MAX / 8) { return MUHARRIR_ERR_OUT_OF_MEMORY; }
+    var sorted = _muharrir_region_alloc(mem, 8 * n + 8);
+    var spare = _muharrir_region_alloc(mem, 8 * n + 8);
+    l.id = _muharrir_region_alloc(mem, 8 * n + 8);
+    l.parent = _muharrir_region_alloc(mem, 8 * n + 8);
+    l.child = _muharrir_region_alloc(mem, 8 * n + 8);
+    l.next = _muharrir_region_alloc(mem, 8 * n + 8);
+    l.seen = _muharrir_region_alloc(mem, 8 * n + 8);
+    if (mem.refused == 1) { return MUHARRIR_ERR_OUT_OF_MEMORY; }
+    # The addresses of the ids in the order of the ids, equal ones in the order they came in.
+    var i = 0;
+    while (i < n) {
+        store64(sorted + 8 * i, ids + 8 * i);
+        i = i + 1;
+    }
+    _muharrir_sort(sorted, spare, n, &_muharrir_id_cmp);
+    # The first of each stays: `seen` says where, for a moment, and `sorted` keeps one address of each.
+    i = 0;
+    var kept = 0;
+    while (i < n) {
+        store64(l.seen + 8 * i, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        var at = load64(sorted + 8 * i);
+        var again = 0;
+        if (kept > 0) { again = load64(at) == load64(load64(sorted + 8 * kept - 8)); }
+        if (again == 0) {
+            store64(sorted + 8 * kept, at);
+            store64(l.seen + (at - ids), 1);
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    # Their places in the tree's own order. `spare` turns a place in `ids` into one of those.
+    i = 0;
+    l.n = 0;
+    while (i < n) {
+        if (load64(l.seen + 8 * i) == 1) {
+            store64(spare + 8 * i, l.n);
+            store64(l.id + 8 * l.n, load64(ids + 8 * i));
+            l.n = l.n + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < l.n) {
+        var parent = 0;
+        var place = -1;
+        if (fncall3(get_parent, ctx, load64(l.id + 8 * i), &parent) != 0) {
+            var found = _muharrir_id_find(sorted, l.n, parent);
+            if (found != 0) { place = load64(spare + (found - ids)); }
+            if (place == i) { place = -1; }
+        }
+        store64(l.parent + 8 * i, place);
+        store64(l.child + 8 * i, -1);
+        store64(l.next + 8 * i, -1);
+        store64(l.seen + 8 * i, -1);
+        i = i + 1;
+    }
+    return MUHARRIR_ERR_NONE;
+}
+
+# How the ids at the addresses a and b compare.
+fn _muharrir_id_cmp(a, b): i64 {
+    if (load64(a) == load64(b)) { return 0; }
+    if (load64(a) < load64(b)) { return -1; }
+    return 1;
+}
+
+# The address, among the `n` in order at `sorted`, where `id` is, or 0.
+#must_use
+fn _muharrir_id_find(sorted, n, id): i64 {
+    var lo = 0;
+    var hi = n;
+    while (lo < hi) {
+        var mid = (lo + hi) / 2;
+        var at = load64(sorted + 8 * mid);
+        if (load64(at) == id) { return at; }
+        if (load64(at) < id) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0;
+}
+
+# Turns the links into a forest: the first member of each cycle loses its parent. Returns how many there were. A walk
+# that comes to its own mark has gone round a cycle, and one that comes to an older mark joins a chain already looked
+# at.
+fn _muharrir_links_break(l: *MuharrirLinks): i64 {
+    var cycles = 0;
+    var start = 0;
+    while (start < l.n) {
+        var node = start;
+        while (node >= 0) {
+            var walk = load64(l.seen + 8 * node);
+            if (walk == -1) {
+                store64(l.seen + 8 * node, start);
+                node = load64(l.parent + 8 * node);
+            } else {
+                if (walk == start) {
+                    var first = node;
+                    var member = load64(l.parent + 8 * node);
+                    while (member != node) {
+                        if (member < first) { first = member; }
+                        member = load64(l.parent + 8 * member);
+                    }
+                    store64(l.parent + 8 * first, -1);
+                    cycles = cycles + 1;
+                }
+                node = -1;
+            }
+        }
+        start = start + 1;
+    }
+    return cycles;
+}
+
+# Walks the forest depth first and appends each node to `h`. Returns a code, and how many nodes lay deeper than the
+# last level.
+fn _muharrir_links_walk(l: *MuharrirLinks, mem: *MuharrirRegion, h: *MuharrirHierarchy, get_name, ctx): (i64, i64) {
+    # Siblings are threaded from the back, so that each list is in the order of the ids.
+    var root = -1;
+    var i = l.n - 1;
+    while (i >= 0) {
+        var parent = load64(l.parent + 8 * i);
+        if (parent >= 0) {
+            store64(l.next + 8 * i, load64(l.child + 8 * parent));
+            store64(l.child + 8 * parent, i);
+        } else {
+            store64(l.next + 8 * i, root);
+            root = i;
+        }
+        i = i - 1;
+    }
+    # `path` is the way down to where the walk is, and `open` the place in `h` of the node open on each level shown.
+    var path = _muharrir_region_alloc(mem, 8 * l.n + 8);
+    var open = _muharrir_region_alloc(mem, 8 * MUHARRIR_MAX_DEPTH);
+    if (mem.refused == 1) { return (MUHARRIR_ERR_OUT_OF_MEMORY, 0); }
+    var clamped = 0;
+    var level = 0;
+    var shown = 0;                                # how many of `open` are
+    store64(path, root);
+    while (level >= 0) {
+        var node = load64(path + 8 * level);
+        if (node < 0) {
+            level = level - 1;
+        } else {
+            store64(path + 8 * level, load64(l.next + 8 * node));
+            var depth = level;
+            if (depth >= MUHARRIR_MAX_DEPTH) {
+                depth = MUHARRIR_MAX_DEPTH - 1;
+                clamped = clamped + 1;
+            }
+            while (shown > depth) {
+                shown = shown - 1;
+                _muharrir_hierarchy_end(h, load64(open + 8 * shown), h.nodes.len);
+            }
+            var id = load64(l.id + 8 * node);
+            var above = -1;
+            if (shown > 0) { above = load64(open + 8 * shown - 8); }
+            store64(open + 8 * shown, h.nodes.len);
+            shown = shown + 1;
+            var e = _muharrir_hierarchy_append(h, id, fncall2(get_name, ctx, id), depth, above);
+            if (e != MUHARRIR_ERR_NONE) { return (e, 0); }
+            if (load64(l.child + 8 * node) >= 0) {
+                level = level + 1;
+                store64(path + 8 * level, load64(l.child + 8 * node));
+            }
+        }
+    }
+    while (shown > 0) {
+        shown = shown - 1;
+        _muharrir_hierarchy_end(h, load64(open + 8 * shown), h.nodes.len);
+    }
+    return (MUHARRIR_ERR_NONE, clamped);
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends the roots, as 0.24.0's `Vec<HierarchyNode>` is written: `[{"id":…,"name":…,"children":[…],"depth":…},…]`.
+# Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `out` as it was, if memory is refused.
+#must_use
+fn muharrir_hierarchy_to_json(h: *MuharrirHierarchy, out: *MuharrirBuf): i64 {
+    var before = out.len;
+    var open: MuharrirBuf;                        # the nodes whose children are being written
+    muharrir_buf_init(&open);
+    var e = _muharrir_buf_cstr(out, "[");
+    var i = 0;
+    while (i < h.nodes.len && e == MUHARRIR_ERR_NONE) {
+        var n: *MuharrirNode = muharrir_hierarchy_at(h, i);
+        e = _muharrir_json_put_comma(out) | _muharrir_buf_cstr(out, "{\"id\":") | _muharrir_buf_u64(out, n.id)
+        | _muharrir_buf_cstr(out, ",\"name\":") | _muharrir_json_put_str(out, muharrir_node_name(n))
+        | _muharrir_buf_cstr(out, ",\"children\":[") | _muharrir_buf_push(&open, i);
+        i = i + 1;
+        while (e == MUHARRIR_ERR_NONE && open.len > 0) {
+            var last: *MuharrirNode = muharrir_hierarchy_at(h, _muharrir_buf_at(&open, open.len - 1));
+            if (last.end > i) { break; }
+            e = _muharrir_buf_cstr(out, "],\"depth\":") | _muharrir_buf_u64(out, last.depth)
+            | _muharrir_buf_cstr(out, "}");
+            open.len = open.len - 1;
+        }
+    }
+    muharrir_buf_drop(&open);
+    return _muharrir_json_wrote(out, before, e | _muharrir_buf_cstr(out, "]"));
+}
+
+# Appends the nodes as 0.24.0's `flatten` gives them: `[{"depth":…,"id":…,"name":…},…]`, in depth-first order.
+#must_use
+fn muharrir_hierarchy_flat_to_json(h: *MuharrirHierarchy, out: *MuharrirBuf): i64 {
+    var before = out.len;
+    var e = _muharrir_buf_cstr(out, "[");
+    var i = 0;
+    while (i < h.nodes.len) {
+        var n: *MuharrirNode = muharrir_hierarchy_at(h, i);
+        e = e | _muharrir_json_put_comma(out) | _muharrir_buf_cstr(out, "{\"depth\":") | _muharrir_buf_u64(out, n.depth)
+        | _muharrir_buf_cstr(out, ",\"id\":") | _muharrir_buf_u64(out, n.id) | _muharrir_buf_cstr(out, ",\"name\":")
+        | _muharrir_json_put_str(out, muharrir_node_name(n)) | _muharrir_buf_cstr(out, "}");
+        i = i + 1;
+    }
+    return _muharrir_json_wrote(out, before, e | _muharrir_buf_cstr(out, "]"));
+}
+
+# Reads what muharrir_hierarchy_to_json writes into `h`, which may hold a tree: it is freed once the read has succeeded.
+# A node's depth is the one that is written there, as serde reads it. `err` may be 0.
+fn muharrir_hierarchy_from_json(h: *MuharrirHierarchy, text: Str, err: *MuharrirError): i64 {
+    var fresh: MuharrirHierarchy;
+    muharrir_hierarchy_init(&fresh);
+    var r: MuharrirJson;
+    # `todo` holds, for each open level, the array of nodes, the place in it, and the node it belongs to.
+    var todo: MuharrirBuf;
+    muharrir_buf_init(&todo);
+    _muharrir_hierarchy_enter(&r, &todo, _muharrir_json_open(&r, text, err), -1);
+    while (r.code == MUHARRIR_ERR_NONE && todo.len > 0) {
+        var at = todo.ptr + 8 * (todo.len - 3);
+        var list = load64(at);
+        var i = load64(at + 8);
+        var above = load64(at + 16);
+        if (i == bayan_json_v_arr_len(list)) {
+            if (above >= 0) { _muharrir_hierarchy_end(&fresh, above, fresh.nodes.len); }
+            todo.len = todo.len - 3;
+        } else {
+            store64(at + 8, i + 1);
+            var v = _muharrir_json_struct(&r, bayan_json_v_arr_get(list, i), 4);
+            var id = _muharrir_json_u64(&r, _muharrir_json_field(&r, v, 0, "id"));
+            var name: Str = _muharrir_json_str(&r, _muharrir_json_field(&r, v, 1, "name"));
+            var children = _muharrir_json_field(&r, v, 2, "children");
+            var depth = _muharrir_json_u64(&r, _muharrir_json_field(&r, v, 3, "depth"));
+            if (r.code == MUHARRIR_ERR_NONE) {
+                r.code = _muharrir_hierarchy_append(&fresh, id, name, depth, above);
+                r.name = "children";
+                _muharrir_hierarchy_enter(&r, &todo, children, fresh.nodes.len - 1);
+            }
+        }
+    }
+    if (r.code == MUHARRIR_ERR_OUT_OF_MEMORY) { muharrir_error_set(err, r.code, _muharrir_empty()); }
+    muharrir_buf_drop(&todo);
+    var e = _muharrir_json_close(&r);
+    if (e != MUHARRIR_ERR_NONE) {
+        muharrir_hierarchy_drop(&fresh);
+        return e;
+    }
+    muharrir_hierarchy_drop(h);
+    memcpy(h, &fresh, sizeof(MuharrirHierarchy));
+    return e;
+}
+
+# Opens the array `v`, the children of `node`.
+fn _muharrir_hierarchy_enter(r: *MuharrirJson, todo: *MuharrirBuf, v, node): i64 {
+    v = _muharrir_json_array(r, v);
+    if (r.code != MUHARRIR_ERR_NONE) { return 0; }
+    r.code = _muharrir_buf_push(todo, v) | _muharrir_buf_push(todo, 0) | _muharrir_buf_push(todo, node);
+    return 0;
+}

@@ -1,0 +1,371 @@
+# core.bcyr — the twins of 0.24.0's criterion benches of the core modules, under their names. The Rust column is in
+# docs/benchmarks-rust-v-cyrius.md.
+
+include "src/owned.cyr"
+include "src/error.cyr"
+include "src/logging.cyr"
+include "src/json.cyr"
+include "src/hierarchy.cyr"
+include "src/inspector.cyr"
+include "src/command.cyr"
+include "src/notification.cyr"
+include "src/selection.cyr"
+include "src/dirty.cyr"
+include "src/recent.cyr"
+include "src/prefs.cyr"
+
+const WINDOWS = 15;       # the least of these is the figure to read on a busy host
+const FOREVER = 0x7FFFFFFFFFFFFFFF;
+
+var sink = 0;
+# The texts, which texts() makes: a literal is a Str only where it is an argument.
+var transform = 0;
+var field = 0;
+var batch = 0;
+var message = 0;
+var note = 0;
+var who = 0;
+fn keep(s: Str): i64 { return s; }
+fn texts(): i64 {
+    transform = keep("Transform");
+    field = keep("field");
+    batch = keep("batch");
+    message = keep("benchmark msg");
+    note = keep("notification message");
+    who = keep("bench");
+    return 0;
+}
+
+# Counts a failure, so that no bench times an error.
+var failed = 0;
+fn must(e): i64 {
+    if (e != MUHARRIR_ERR_NONE) { failed = failed + 1; }
+    return 0;
+}
+
+var digits[32];
+var word: i64[2];                                 # the Str that text() gives
+var many: i64[1000];                              # 0 to 999
+var target: i64[1024];                            # the list that PushCmd changes: its length, then its numbers
+
+# "<c><n>" as a Str that stays until the next call: format!("N{id}").
+fn text(c, n): Str {
+    var at = &digits;
+    if (c != 0) {
+        store8(at, c);
+        at = at + 1;
+    }
+    var len = at - &digits + fmt_int_buf(n, at);
+    store64(&word, &digits);
+    store64(&word + 8, len);
+    return &word;
+}
+
+fn no_parent(ctx, id, out): i64 { return 0; }
+fn one_before(ctx, id, out): i64 {
+    store64(out, id - 1);
+    return id > 0;
+}
+fn four_each(ctx, id, out): i64 {
+    store64(out, (id - 1) / 4);
+    return id > 0;
+}
+fn first_one(ctx, id, out): i64 {
+    store64(out, 0);
+    return id > 0;
+}
+fn name_n(ctx, id): Str { return text(78, id); }
+fn name_l(ctx, id): Str { return text(76, id); }
+
+fn tree(n, parent, name): i64 {
+    var h: MuharrirHierarchy;
+    muharrir_hierarchy_init(&h);
+    var e = muharrir_hierarchy_build(&h, &many, n, parent, name, 0);
+    must(e);
+    sink = sink + muharrir_hierarchy_len(&h);
+    return muharrir_hierarchy_drop(&h);
+}
+
+fn hierarchy_flat_100(): i64 { return tree(100, &no_parent, &name_n); }
+fn hierarchy_deep_20(): i64 { return tree(20, &one_before, &name_l); }
+fn hierarchy_tree_1000(): i64 { return tree(1000, &four_each, &name_n); }
+
+# The arena is the flattened tree already, so this walks it as a panel does; Rust makes a list of 50 entries.
+var wide_words[4];
+fn wide(): *MuharrirHierarchy { return &wide_words; }
+fn flatten_50_nodes(): i64 {
+    var i = 0;
+    while (i < muharrir_hierarchy_len(wide())) {
+        var n: *MuharrirNode = muharrir_hierarchy_at(wide(), i);
+        sink = sink + muharrir_node_depth(n) + str_len(muharrir_node_name(n));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn property_sheet_build_20(): i64 {
+    var s: MuharrirPropertySheet;
+    muharrir_sheet_init(&s);
+    var i = 0;
+    while (i < 20) {
+        must(muharrir_sheet_push(&s, transform, field, text(0, i)));
+        i = i + 1;
+    }
+    return muharrir_sheet_drop(&s);
+}
+
+fn push_apply(d, t): i64 {
+    var n = load64(t) + 1;
+    store64(t, n);
+    store64(t + 8 * n, d);
+    return 0;
+}
+fn push_reverse(d, t): i64 {
+    store64(t, load64(t) - 1);
+    return 0;
+}
+fn push_says(d): cstring { return "push"; }
+var push_ops[4];
+fn as_ops(p): *MuharrirCommandOps { return p; }
+fn push_cmd(c: *MuharrirCommand, i): i64 {
+    c.data = i;
+    c.ops = as_ops(&push_ops);
+    return 0;
+}
+
+fn command_execute_100(): i64 {
+    var h: MuharrirCommandHistory;
+    var c: MuharrirCommand;
+    muharrir_command_history_init_with(&h, 200);
+    store64(&target, 0);
+    var i = 0;
+    while (i < 100) {
+        push_cmd(&c, i);
+        must(muharrir_command_history_execute(&h, &c, &target));
+        i = i + 1;
+    }
+    return muharrir_command_history_drop(&h);
+}
+
+fn command_push_100(): i64 {
+    var h: MuharrirCommandHistory;
+    var c: MuharrirCommand;
+    muharrir_command_history_init_with(&h, 200);
+    var i = 0;
+    while (i < 100) {
+        push_cmd(&c, i);
+        must(muharrir_command_history_push(&h, &c));
+        i = i + 1;
+    }
+    return muharrir_command_history_drop(&h);
+}
+
+var hundred_words[16];
+fn hundred(): *MuharrirCommandHistory { return &hundred_words; }
+fn command_undo_redo_cycle(): i64 {
+    must(muharrir_command_history_undo(hundred(), &target, 0));
+    must(muharrir_command_history_redo(hundred(), &target, 0));
+    return 0;
+}
+
+fn command_compound_10(): i64 {
+    var ten: MuharrirCommand[10];
+    var group: MuharrirCommand;
+    var i = 0;
+    while (i < 10) {
+        push_cmd(&ten + sizeof(MuharrirCommand) * i, i);
+        i = i + 1;
+    }
+    store64(&target, 0);
+    must(muharrir_compound_init(&group, batch, &ten, 10));
+    must(muharrir_command_apply(&group, &target));
+    return muharrir_command_drop(&group);
+}
+
+fn toast_push_gc_100(): i64 {
+    var s: MuharrirToasts;
+    muharrir_toasts_init(&s);
+    var i = 0;
+    while (i < 100) {
+        must(muharrir_toasts_push(&s, message, MUHARRIR_SEVERITY_INFO));
+        i = i + 1;
+    }
+    muharrir_toasts_gc(&s);
+    sink = sink + muharrir_toasts_len(&s);
+    return muharrir_toasts_drop(&s);
+}
+
+var lasting_words[4];
+fn lasting(): *MuharrirToasts { return &lasting_words; }
+fn toast_gc_100(): i64 {
+    muharrir_toasts_gc(lasting());
+    sink = sink + muharrir_toasts_len(lasting());
+    return 0;
+}
+
+fn notification_log_push_100(): i64 {
+    var l: MuharrirNotificationLog;
+    muharrir_notification_log_init_with(&l, 200);
+    var i = 0;
+    while (i < 100) {
+        must(muharrir_notification_log_push(&l, note, MUHARRIR_SEVERITY_INFO, who));
+        i = i + 1;
+    }
+    return muharrir_notification_log_drop(&l);
+}
+
+fn selection_toggle_100(): i64 {
+    var s: MuharrirSelection;
+    muharrir_selection_init(&s, 0);
+    var i = 0;
+    while (i < 100) {
+        must(muharrir_selection_toggle(&s, i));
+        i = i + 1;
+    }
+    return muharrir_selection_drop(&s);
+}
+
+var kept_words[8];
+fn kept(): *MuharrirSelection { return &kept_words; }
+fn selection_select_many_1000(): i64 {
+    must(muharrir_selection_select_many(kept(), &many, 1000));
+    return 0;
+}
+
+var some_words[8];
+fn some(): *MuharrirSelection { return &some_words; }
+fn selection_contains_in_100(): i64 {
+    sink = sink + muharrir_selection_contains(some(), 50) + muharrir_selection_contains(some(), 999);
+    return 0;
+}
+
+var paths: i64[40];                               # 20 Strs
+fn recent_add_20(): i64 {
+    var r: MuharrirRecentFiles;
+    muharrir_recent_init(&r);
+    var i = 0;
+    while (i < 20) {
+        must(muharrir_recent_add(&r, &paths + 16 * i));
+        i = i + 1;
+    }
+    return muharrir_recent_drop(&r);
+}
+
+var prefs_words[8];
+fn prefs(): *MuharrirRecentFiles { return &prefs_words; }
+var file: i64[2];
+fn recent_json(r: *MuharrirRecentFiles, out: *MuharrirBuf): i64 { return muharrir_recent_to_json(r, out); }
+fn json_recent(r: *MuharrirRecentFiles, t: Str, err: *MuharrirError): i64 {
+    return muharrir_recent_from_json(r, t, err);
+}
+fn prefs_save(): i64 {
+    must(muharrir_prefs_save(&file, prefs(), &recent_json, 0));
+    return 0;
+}
+fn prefs_load(): i64 {
+    var r: MuharrirRecentFiles;
+    muharrir_recent_init(&r);
+    must(muharrir_prefs_load(&file, &r, &json_recent, 0));
+    return muharrir_recent_drop(&r);
+}
+
+# Times WINDOWS windows of `calls` calls of fp.
+fn measure(name: cstring, fp, calls) {
+    var b = bench_new(name);
+    var w = 0;
+    while (w < WINDOWS) {
+        var i = 0;
+        bench_batch_start(b);
+        while (i < calls) {
+            fncall0(fp);
+            i = i + 1;
+        }
+        bench_batch_stop(b, calls);
+        w = w + 1;
+    }
+    bench_report(b);
+    return 0;
+}
+
+# What the benches start from.
+fn prepare(): i64 {
+    var i = 0;
+    while (i < 1000) {
+        many[i] = i;
+        i = i + 1;
+    }
+    muharrir_hierarchy_init(wide());
+    must(muharrir_hierarchy_build(wide(), &many, 50, &first_one, &name_n, 0));
+    var ops: *MuharrirCommandOps = as_ops(&push_ops);
+    ops.apply = &push_apply;
+    ops.reverse = &push_reverse;
+    ops.describe = &push_says;
+    ops.drop = 0;
+    muharrir_toasts_init(lasting());
+    muharrir_selection_init(kept(), 0);
+    muharrir_selection_init(some(), 0);
+    i = 0;
+    while (i < 100) {
+        var t: MuharrirToast;
+        must(muharrir_toast_init_with(&t, message, MUHARRIR_SEVERITY_INFO, FOREVER));
+        must(muharrir_toasts_push_toast(lasting(), &t));
+        must(muharrir_selection_add(some(), i));
+        i = i + 1;
+    }
+    muharrir_recent_init_with(prefs(), 20);
+    i = 0;
+    while (i < 20) {
+        var name = fl_alloc(32);
+        memcpy(name, "/projects/", 10);
+        var n = 10 + fmt_int_buf(i, name + 10);
+        memcpy(name + n, ".proj", 5);
+        paths[2 * i] = name;
+        paths[2 * i + 1] = n + 5;
+        must(muharrir_recent_add(prefs(), &paths + 16 * i));
+        i = i + 1;
+    }
+    var scratch = test_scratch("muharrir_bench_prefs");
+    file[0] = scratch;
+    file[1] = strlen(scratch);
+    return 0;
+}
+
+# rust benches/benchmarks.rs: every bench but those of expr, history and hw, which bridges.bcyr has
+fn main(): i64 {
+    alloc_init();
+    texts();
+    prepare();
+    measure("hierarchy_flat_100", &hierarchy_flat_100, 100);
+    measure("hierarchy_deep_20", &hierarchy_deep_20, 400);
+    measure("hierarchy_tree_1000", &hierarchy_tree_1000, 10);
+    measure("flatten_50_nodes", &flatten_50_nodes, 2000);
+    measure("property_sheet_build_20", &property_sheet_build_20, 400);
+    measure("command_execute_100", &command_execute_100, 200);
+    measure("command_push_100", &command_push_100, 200);
+    muharrir_command_history_init_with(hundred(), 200);
+    store64(&target, 0);
+    var i = 0;
+    while (i < 100) {
+        var c: MuharrirCommand;
+        push_cmd(&c, i);
+        must(muharrir_command_history_execute(hundred(), &c, &target));
+        i = i + 1;
+    }
+    measure("command_undo_redo_cycle", &command_undo_redo_cycle, 4000);
+    measure("command_compound_10", &command_compound_10, 1000);
+    measure("toast_push_gc_100", &toast_push_gc_100, 100);
+    measure("toast_gc_100", &toast_gc_100, 1000);
+    measure("notification_log_push_100", &notification_log_push_100, 100);
+    measure("selection_toggle_100", &selection_toggle_100, 100);
+    measure("selection_select_many_1000", &selection_select_many_1000, 5);
+    measure("selection_contains_in_100", &selection_contains_in_100, 2000);
+    measure("recent_add_20", &recent_add_20, 200);
+    measure("prefs_save", &prefs_save, 4);
+    measure("prefs_load", &prefs_load, 40);
+    xunlink(file[0]);
+    if (sink == 1) { println("sink"); }
+    if (failed != 0) { println("a bench failed"); }
+    return failed != 0;
+}
+var r = main();
+sys_exit_group(r);

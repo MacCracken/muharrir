@@ -1,0 +1,60 @@
+# dirty.cyr — whether a document has changes that are not saved (0.24.0's `dirty`).
+#
+# A counter goes up with every change, and a save notes where it stands: a document is dirty when the two differ. It
+# knows nothing of the undo stacks. Call muharrir_dirty_mark after every edit, undo and redo; undoing back to the saved
+# content therefore still counts as dirty. (docs/development/roadmap.md lists the model that would see it.)
+
+struct MuharrirDirtyState { generation; save_point; }
+
+# Makes `d` clean, its counter at 0.
+fn muharrir_dirty_init(d: *MuharrirDirtyState): i64 {
+    d.generation = 0;
+    d.save_point = 0;
+    return 0;
+}
+
+# Notes a change of the document.
+fn muharrir_dirty_mark(d: *MuharrirDirtyState): i64 {
+    d.generation = d.generation + 1;
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_TRACE, "muharrir::dirty", "marked dirty", "#generation", d.generation, 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+# Notes a save that succeeded.
+fn muharrir_dirty_mark_clean(d: *MuharrirDirtyState): i64 {
+    d.save_point = d.generation;
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::dirty", "marked clean", "#save_point", d.save_point, 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+# 1 when there are changes that were not saved.
+#must_use
+fn muharrir_dirty_is_dirty(d: *MuharrirDirtyState): i64 { return d.generation != d.save_point; }
+
+# 1 when there are none.
+#must_use
+fn muharrir_dirty_is_clean(d: *MuharrirDirtyState): i64 { return d.generation == d.save_point; }
+
+# The number of changes so far.
+#must_use
+fn muharrir_dirty_generation(d: *MuharrirDirtyState): i64 { return d.generation; }
+
+# The number of changes there were at the last save.
+#must_use
+fn muharrir_dirty_save_point(d: *MuharrirDirtyState): i64 { return d.save_point; }
+
+# The number of changes since the last save.
+#must_use
+fn muharrir_dirty_changes_since_save(d: *MuharrirDirtyState): i64 { return d.generation - d.save_point; }
+
+# Makes `d` as it was at first.
+fn muharrir_dirty_reset(d: *MuharrirDirtyState): i64 {
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::dirty", "dirty state reset", 0, 0, 0, 0, 0, 0);
+    #endif
+    return muharrir_dirty_init(d);
+}

@@ -1,0 +1,387 @@
+# prefs.tcyr — the preferences file of 0.24.0's `prefs`: its 16 tests, the text it writes, and each way to fail.
+#
+# The preferences are a record of three fields, as in Rust's tests, or a number of them that the size tests want. Files
+# go to a directory of this process under the current one, and are removed.
+
+include "tests/core.cyr"
+
+struct Prefs { theme: MuharrirText; scale; undo; }
+
+fn theme(p: *Prefs): *MuharrirText { return p; }
+
+fn prefs_set(p: *Prefs, name: Str, scale, undo): i64 {
+    p.scale = scale;
+    p.undo = undo;
+    return fine(_muharrir_text_set(theme(p), name), "a theme");
+}
+
+fn prefs_default(p: *Prefs): i64 {
+    p.scale = 1;
+    p.undo = 0;
+    _muharrir_text_drop(theme(p));                # what was there before the read failed
+    return _muharrir_text_set(theme(p), "plain");
+}
+
+fn prefs_to_json(p: *Prefs, out: *MuharrirBuf): i64 {
+    return _muharrir_buf_cstr(out, "{\"scale\":") | _muharrir_buf_u64(out, p.scale)
+    | _muharrir_buf_cstr(out, ",\"theme\":")
+    | _muharrir_json_put_str(out, _muharrir_text_str(p)) | _muharrir_buf_cstr(out, ",\"undo\":")
+    | _muharrir_buf_u64(out, p.undo) | _muharrir_buf_cstr(out, "}");
+}
+
+fn prefs_from_json(p: *Prefs, text: Str, err: *MuharrirError): i64 {
+    var r: MuharrirJson;
+    var v = _muharrir_json_struct(&r, _muharrir_json_open(&r, text, err), 3);
+    var scale = _muharrir_json_u64(&r, _muharrir_json_field(&r, v, 0, "scale"));
+    var name: Str = _muharrir_json_str(&r, _muharrir_json_field(&r, v, 1, "theme"));
+    var undo = _muharrir_json_u64(&r, _muharrir_json_field(&r, v, 2, "undo"));
+    if (r.code == MUHARRIR_ERR_NONE) {
+        _muharrir_text_drop(theme(p));
+        r.code = _muharrir_text_set(theme(p), name);
+        p.scale = scale;
+        p.undo = undo;
+    }
+    return _muharrir_json_close(&r);
+}
+
+# As JSON this record is a list of so many zeros, and one that cannot be written.
+fn zeros_to_json(n, out: *MuharrirBuf): i64 {
+    var e = _muharrir_buf_reserve(out, 2 * n + 2, 1) | _muharrir_buf_cstr(out, "[0");
+    while (n > 1) {
+        e = e | _muharrir_buf_cstr(out, ",0");
+        n = n - 1;
+    }
+    return e | _muharrir_buf_cstr(out, "]");
+}
+
+const UNWRITABLE = 2001;
+fn no_json(p, out): i64 { return UNWRITABLE; }
+
+var place[64];                                    # this process's directory
+var path_words[4];                                # the last path made
+
+fn path(): *MuharrirBuf { return &path_words; }
+
+# The path of `name` in this test's directory, NUL-ended.
+fn at(name: cstring): Str {
+    var b: *MuharrirBuf = path();
+    b.len = 0;
+    fine(_muharrir_buf_cstr(b, &place) | _muharrir_buf_cstr(b, "/") | _muharrir_buf_cstr(b, name)
+      | _muharrir_buf_append(b, "\0", 1, 1), "a path");
+    b.len = b.len - 1;
+    return muharrir_buf_str(b);
+}
+
+fn c_at(name: cstring): cstring {
+    at(name);
+    var b: *MuharrirBuf = path();
+    return b.ptr;
+}
+
+fn put_file(name: cstring, text: cstring, n): i64 {
+    var fd = file_open(c_at(name), O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
+    assert(fd >= 0, "a file to test with");
+    assert_eq(file_write(fd, text, n), n, "its bytes");
+    return file_close(fd);
+}
+
+# Checks the bytes of the file `name`.
+fn file_says(name: cstring, want: cstring, what): i64 {
+    var got: MuharrirBuf;
+    muharrir_buf_init(&got);
+    assert_eq(_muharrir_read_file(c_at(name), &got), 0, what);
+    says(muharrir_buf_str(&got), want, what);
+    return muharrir_buf_drop(&got);
+}
+
+# How many names a directory has, `.` and `..` not counted.
+fn names(name: cstring): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return -1;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var fd = xopen(c_at(name), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) { return fd; }
+    var list[4096];
+    var n = 0;
+    var got = xgetdents(fd, &list, 4096);
+    while (got > 0) {
+        var i = 0;
+        while (i < got) {
+            i = i + load16(&list + i + 16);
+            n = n + 1;
+        }
+        got = xgetdents(fd, &list, 4096);
+    }
+    file_close(fd);
+    return n - 2;
+    #endif
+}
+
+# Checks that the directory `name` holds `want` files. Windows has no such list here.
+fn alone(name: cstring, want): i64 {
+    #ifndef CYRIUS_TARGET_WIN
+    assert_eq(names(name), want, "no temporary file is left");
+    #endif
+    return 0;
+}
+
+fn test_round_trip(): i64 {
+    var p: Prefs;
+    var q: Prefs;
+    test_group("save_and_load, creates_parent_directories");
+    prefs_set(&p, "dark \"é\"", 3, 100);
+    fine(muharrir_prefs_save(at("deep/nested/prefs.json"), &p, &prefs_to_json, 0), "save");
+    file_says("deep/nested/prefs.json", "{\n  \"scale\": 3,\n  \"theme\": \"dark \\\"é\\\"\",\n  \"undo\": 100\n}",
+      "serde_json's pretty text");
+    prefs_set(&q, "", 0, 0);
+    fine(muharrir_prefs_load(at("deep/nested/prefs.json"), &q, &prefs_from_json, 0), "load");
+    says(_muharrir_text_str(&q), "dark \"é\"", "theme");
+    assert_eq(q.scale, 3, "scale");
+    assert_eq(q.undo, 100, "undo");
+    alone("deep/nested", 1);
+
+    test_group("save_replaces_file_and_leaves_no_temporaries");
+    _muharrir_text_drop(theme(&q));
+    prefs_set(&q, "x", 1, 2);
+    fine(muharrir_prefs_save(at("deep/nested/prefs.json"), &q, &prefs_to_json, 0), "save");
+    file_says("deep/nested/prefs.json", "{\n  \"scale\": 1,\n  \"theme\": \"x\",\n  \"undo\": 2\n}",
+      "the shorter text");
+    alone("deep/nested", 1);
+    fine(muharrir_prefs_save(at("deep//nested/./prefs.json"), &p, &prefs_to_json, 0), "a path written another way");
+    alone("deep/nested", 1);
+
+    test_group("unix_permissions");
+    #ifndef CYRIUS_TARGET_WIN
+    var st[256];
+    assert_eq(xstat(c_at("deep/nested/prefs.json"), &st), 0, "stat");
+    assert_eq(load32(&st + STAT_MODE) & 0x1FF, 0x180, "0600");
+    #endif
+    _muharrir_text_drop(theme(&p));
+    return _muharrir_text_drop(theme(&q));
+}
+
+fn test_load_errors(): i64 {
+    var p: Prefs;
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    prefs_set(&p, "kept", 7, 7);
+    test_group("load_nonexistent_returns_error, prefs_error_display");
+    muharrir_prefs_load(at("no/such/file.json"), &p, &prefs_from_json, &err);
+    assert_eq(err.number, 2, "ENOENT");
+    fails(&err, MUHARRIR_ERR_IO, "io error: No such file or directory (os error 2)", "a file that is not there");
+    says(_muharrir_text_str(&p), "kept", "the record is as it was");
+
+    test_group("load_rejects_oversized_file, size_limit_applies_to_special_files");
+    var big = fl_alloc(MUHARRIR_MAX_PREFS_SIZE + 1);
+    memset(big, 32, MUHARRIR_MAX_PREFS_SIZE + 1);
+    put_file("huge.json", big, MUHARRIR_MAX_PREFS_SIZE + 1);
+    muharrir_prefs_load(at("huge.json"), &p, &prefs_from_json, &err);
+    fails(&err, MUHARRIR_ERR_IO, "io error: preferences too large (max 1048576 bytes)", "a byte too many");
+    memcpy(big, "{\"scale\":1,\"theme\":\"full\",\"undo\":1}", 35);
+    put_file("huge.json", big, MUHARRIR_MAX_PREFS_SIZE);
+    fine(muharrir_prefs_load(at("huge.json"), &p, &prefs_from_json, &err), "exactly as many as are allowed");
+    says(_muharrir_text_str(&p), "full", "are read");
+    fl_free(big);
+    #ifndef CYRIUS_TARGET_WIN
+    muharrir_prefs_load("/dev/zero", &p, &prefs_from_json, &err);
+    fails(&err, MUHARRIR_ERR_IO, "io error: preferences too large (max 1048576 bytes)", "a file without an end");
+    muharrir_prefs_load(at("deep"), &p, &prefs_from_json, &err);
+    fails(&err, MUHARRIR_ERR_IO, "io error: Is a directory (os error 21)", "a directory");
+    #endif
+
+    test_group("load_or_default_missing, load_or_default_bad_json");
+    var why = muharrir_prefs_load_or_default(at("none.json"), &p, &prefs_from_json, &prefs_default, 0);
+    assert_eq(why, MUHARRIR_ERR_IO, "no file");
+    says(_muharrir_text_str(&p), "plain", "the defaults");
+    p.scale = 5;
+    put_file("bad.json", "not valid json{{{", 17);
+    why = muharrir_prefs_load_or_default(at("bad.json"), &p, &prefs_from_json, &prefs_default, &err);
+    assert_eq(why, MUHARRIR_ERR_JSON, "a file that is not JSON");
+    assert_eq(err.code, MUHARRIR_ERR_JSON, "and why");
+    assert_eq(p.scale, 1, "the defaults");
+    muharrir_error_drop(&err);
+    fine(muharrir_prefs_load_or_default(at("huge.json"), &p, &prefs_from_json, &prefs_default, &err), "a good file");
+    says(_muharrir_text_str(&p), "full", "is read");
+    return _muharrir_text_drop(theme(&p));
+}
+
+fn test_save_errors(): i64 {
+    var p: Prefs;
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    prefs_set(&p, "old", 1, 1);
+    test_group("failed_save_keeps_previous_file");
+    fine(muharrir_prefs_save(at("s/prefs.json"), &p, &prefs_to_json, 0), "save");
+    var old: cstring = "{\n  \"scale\": 1,\n  \"theme\": \"old\",\n  \"undo\": 1\n}";
+    # Loading would refuse this size, so saving must not replace the file.
+    muharrir_prefs_save(at("s/prefs.json"), MUHARRIR_MAX_PREFS_SIZE, &zeros_to_json, &err);
+    fails(&err, MUHARRIR_ERR_IO, "io error: preferences too large (max 1048576 bytes)", "too much to save");
+    assert_eq(muharrir_prefs_save(at("s/prefs.json"), 0, &no_json, &err), UNWRITABLE, "the program's own error");
+    muharrir_error_drop(&err);
+    file_says("s/prefs.json", old, "the old file is there");
+    alone("s", 1);
+
+    test_group("save_rejects_paths_that_are_not_files");
+    muharrir_prefs_save(at("s"), &p, &prefs_to_json, &err);
+    fails(&err, MUHARRIR_ERR_IO, "io error: preferences path is not a regular file", "a directory");
+    muharrir_prefs_save("/", &p, &prefs_to_json, &err);
+    fails(&err, MUHARRIR_ERR_IO, "io error: preferences path is not a regular file", "the root");
+    muharrir_prefs_save("", &p, &prefs_to_json, &err);
+    fails(&err, MUHARRIR_ERR_IO, "io error: preferences path has no file name", "no path");
+    var broken[4];
+    memcpy(&broken, "a\0b", 3);
+    var s: MuharrirText;
+    s.data = &broken;
+    s.len = 3;
+    muharrir_prefs_save(_muharrir_text_str(&s), &p, &prefs_to_json, &err);
+    fails(&err, MUHARRIR_ERR_IO, "io error: file name contained an unexpected NUL byte", "a path with a NUL");
+    #ifndef CYRIUS_TARGET_WIN
+    muharrir_prefs_save(at("s/prefs.json/below"), &p, &prefs_to_json, &err);
+    fails(&err, MUHARRIR_ERR_IO, "io error: File exists (os error 17)",
+      "below a file, as Rust's create_dir_all says it");
+    muharrir_prefs_save("/dev/null", &p, &prefs_to_json, &err);
+    fails(&err, MUHARRIR_ERR_IO, "io error: preferences path is not a regular file", "a device");
+    muharrir_prefs_save("/proc/muharrir/prefs.json", &p, &prefs_to_json, &err);
+    assert_eq(err.number, 2, "a directory that the system will not make");
+    muharrir_error_drop(&err);
+    #endif
+    file_says("s/prefs.json", old, "the old file is there");
+
+    test_group("without memory");
+    var refused = 0;
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    p.scale = 2;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 60) {
+        file_says("s/prefs.json", old, "the old file is there");
+        var to: Str = at("s/prefs.json");
+        fl_fail_after(refused);
+        e = muharrir_prefs_save(to, &p, &prefs_to_json, 0);
+        fl_fail_after(-1);
+        refused = refused + 1;
+    }
+    fine(e, "save once there is enough");
+    assert_gt(refused, 3, "after several refusals");
+    alone("s", 1);
+    return _muharrir_text_drop(theme(&p));
+}
+
+fn test_links(): i64 {
+    test_group("save_writes_through_symlink");
+    #ifndef CYRIUS_TARGET_WIN
+    var p: Prefs;
+    prefs_set(&p, "old", 1, 1);
+    fine(muharrir_prefs_save(at("l/dotfiles/prefs.json"), &p, &prefs_to_json, 0), "save");
+    assert_eq(xsymlink("dotfiles/prefs.json", c_at("l/prefs.json")), 0, "a link");
+    assert_eq(xsymlink("prefs.json", c_at("l/twice.json")), 0, "a link to it");
+    _muharrir_text_drop(theme(&p));
+    prefs_set(&p, "new", 1, 1);
+    fine(muharrir_prefs_save(at("l/twice.json"), &p, &prefs_to_json, 0), "save through both");
+    file_says("l/dotfiles/prefs.json", "{\n  \"scale\": 1,\n  \"theme\": \"new\",\n  \"undo\": 1\n}",
+      "the file itself");
+    var buf[64];
+    assert_eq(xreadlink(c_at("l/twice.json"), &buf, 64), 10, "the first link is there");
+    assert_eq(xreadlink(c_at("l/prefs.json"), &buf, 64), 19, "and the second");
+    alone("l", 3);
+    alone("l/dotfiles", 1);
+    #endif
+
+    test_group("a link that leads nowhere is replaced, as in 0.24.0");
+    #ifndef CYRIUS_TARGET_WIN
+    assert_eq(xsymlink("gone.json", c_at("l/broken.json")), 0, "a link");
+    fine(muharrir_prefs_save(at("l/broken.json"), &p, &prefs_to_json, 0), "save");
+    assert_eq(xreadlink(c_at("l/broken.json"), &buf, 64), -22, "it is a file now");
+    alone("l", 4);
+    _muharrir_text_drop(theme(&p));
+    #endif
+    return 0;
+}
+
+# The base directory for these two variables, 0 for one that is not set.
+fn base(xdg, home, want: cstring, what): i64 {
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    fine(_muharrir_config_base(xdg, home, &out), what);
+    says(muharrir_buf_str(&out), want, what);
+    return muharrir_buf_drop(&out);
+}
+
+# The XDG Base Directory Specification: a path that is not absolute "should be considered invalid and ignored".
+fn test_config(): i64 {
+    test_group("config_base_follows_xdg_rules");
+    base("/x", "/h", "/x", "XDG_CONFIG_HOME");
+    base(0, "/h", "/h/.config", "not set");
+    base("", "/h", "/h/.config", "empty");
+    base("rel/path", "/h", "/h/.config", "relative");
+    base(0, "/h/", "/h/.config", "a home that ends with a slash");
+    base(0, 0, ".", "no home");
+    base(0, "", ".", "an empty home");
+
+    test_group("config_dir_has_app_name");
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    fine(muharrir_config_dir("muharrir", &out), "config_dir");
+    assert(out.len > 9, "a path");
+    assert_eq(memeq(out.ptr + out.len - 9, "/muharrir", 9), 1, "that ends with the name");
+    out.len = 0;
+    fine(muharrir_config_dir("/opt/app", &out), "config_dir");
+    says(muharrir_buf_str(&out), "/opt/app", "an absolute name is the path, as Rust joins it");
+    return muharrir_buf_drop(&out);
+}
+
+fn pretty(text: Str, want: cstring, what): i64 {
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    fine(_muharrir_json_pretty(&out, text), what);
+    says(muharrir_buf_str(&out), want, what);
+    return muharrir_buf_drop(&out);
+}
+
+fn test_pretty(): i64 {
+    test_group("the pretty printer");
+    pretty("7", "7", "a number");
+    pretty("{}", "{}", "an empty object");
+    pretty("[ ]", "[]", "an empty array with a blank");
+    pretty("[1,2]", "[\n  1,\n  2\n]", "an array");
+    pretty("{\"a\":[],\"b\":{\"c\":[{}]}}", "{\n  \"a\": [],\n  \"b\": {\n    \"c\": [\n      {}\n    ]\n  }\n}",
+      "nested");
+    pretty("[\"a\\\"],{\\\\\",\"b:\"]", "[\n  \"a\\\"],{\\\\\",\n  \"b:\"\n]", "strings are left alone");
+    return pretty("{\n \"a\" : true ,\"b\": -1.5e3}", "{\n  \"a\": true,\n  \"b\": -1.5e3\n}",
+      "text that was pretty already");
+}
+
+# Removes what the tests made.
+fn clean_up(): i64 {
+    xunlink(c_at("deep/nested/prefs.json"));
+    xunlink(c_at("huge.json"));
+    xunlink(c_at("bad.json"));
+    xunlink(c_at("s/prefs.json"));
+    xunlink(c_at("l/dotfiles/prefs.json"));
+    xunlink(c_at("l/prefs.json"));
+    xunlink(c_at("l/twice.json"));
+    xunlink(c_at("l/broken.json"));
+    xrmdir(c_at("deep/nested"));
+    xrmdir(c_at("deep"));
+    xrmdir(c_at("s"));
+    xrmdir(c_at("l/dotfiles"));
+    xrmdir(c_at("l"));
+    return assert_eq(xrmdir(&place), 0, "nothing else was left behind");
+}
+
+fn main(): i64 {
+    begin();
+    var name = test_scratch("muharrir_prefs");
+    memcpy(&place, name, strlen(name) + 1);
+    muharrir_buf_init(path());
+    test_round_trip();
+    test_load_errors();
+    test_save_errors();
+    test_links();
+    test_config();
+    test_pretty();
+    clean_up();
+    muharrir_buf_drop(path());
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

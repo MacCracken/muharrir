@@ -1,0 +1,1599 @@
+# real.cyr — exact real arithmetic: the numbers of an expression, held exactly or inside a proven bound, and rounded to
+# an f64 once, at the end (README.md beside this file).
+#
+# A number is a rational, held exactly, or a ball: a midpoint and a radius that the true value is proven to lie within.
+# Rational operations stay rational. Roots, logarithms and the rest give balls whose radius follows from the working
+# precision `prec`, in bits. The last step rounds both ends of the ball: when they give the same f64, that is the value
+# correctly rounded, whatever the ball's centre was. When they do not, or when a step asks for something the ball leaves
+# open (is this below zero? which integer is under it?), the pass stops with _MHR_RETRY and its caller starts again with
+# more bits. Everything here is integer arithmetic, so every target gives the same bits.
+#
+# The last pass works at _MHR_LAST bits, and more for the exponents it meets. Where a step still has to choose there (a
+# sign, floor, a divisor, a tie), two numbers that agree to _MHR_TINY bits below the smallest number met on the way are
+# taken for equal: `floor(4 * atan(1) / pi)` is 1. No method decides that for every expression (D. Richardson, J.
+# Symbolic Logic 33, 1968), and README.md says what follows from it. Whatever is not that close, or comes from numbers
+# too small to follow, is MUHARRIR_ERR_EXPR_UNRESOLVED, and no value.
+#
+# Three layers: naturals (`_mhr_nat_*`), radii (`_mhr_mag_*`) and numbers. Every function takes the state `c` first,
+# draws its memory from c's region, and returns 0 for a number once `c.code` is set; each takes a 0 it is given in the
+# same way, so a chain of calls needs one look at `c.code`, at its end.
+
+# The state of one pass: its memory, the first thing that went wrong, the working precision, whether it is the last
+# pass, the largest and the smallest binary exponent met (0 if none is above or below it), the sign of an overflow, and
+# π and ln 2 at the precisions they were made for.
+struct MuharrirReal { mem: MuharrirRegion; code; prec; last; top; low; huge; pi; pi_prec; ln2; ln2_prec; }
+
+# A number. A rational (`ball` 0) is s·(n/d)·2^e with n and d odd naturals without a common factor and s −1, 0 or 1;
+# d is 0 for 1. A ball is within rm·2^re of s·n·2^e; its d is 0.
+struct MuharrirNum { ball; s; n; d; e; rm; re; }
+
+# The code for what cannot be decided, one past the library's own.
+const MUHARRIR_ERR_EXPR_UNRESOLVED = 19;
+
+# What `c.code` can hold besides 0, MUHARRIR_ERR_OUT_OF_MEMORY and MUHARRIR_ERR_EXPR_UNRESOLVED.
+const _MHR_RETRY = -1;                # more bits are needed
+const _MHR_HUGE = -2;                 # the value is past 2^(2^40)
+
+# The bits in a limb. 248 products of two limbs add up within a word with room for a carry.
+const _MHR_W = 28;
+const _MHR_BASE = 268435456;
+const _MHR_MASK = 268435455;
+
+# The bits a rational's n and d may have before it is held as a ball.
+const _MHR_CAP = 6800;
+# The first two passes' precisions, and the last one's before what the exponents add.
+const _MHR_FIRST = 128;
+const _MHR_SECOND = 320;
+const _MHR_LAST = 1280;
+# The largest exponent the last pass allows for, up and down: past the product of two f64s.
+const _MHR_TOP = 2200;
+# On the last pass a choice takes a radius for none that is 2^_MHR_TINY times smaller than the smallest number met.
+const _MHR_TINY = 1100;
+# The exponents of a value too large and of one too small to follow.
+const _MHR_FAR = 1099511627776;
+
+# ── the state ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Makes `c` a new state for a pass at `prec` bits.
+fn _mhr_open(c: *MuharrirReal, prec, last): i64 {
+    _muharrir_region_init(_mhr_mem(c));
+    c.code = 0;
+    c.prec = prec;
+    c.last = last;
+    c.top = 0;
+    c.low = 0;
+    c.huge = 0;
+    c.pi = 0;
+    c.pi_prec = 0;
+    c.ln2 = 0;
+    c.ln2_prec = 0;
+    return 0;
+}
+
+# Frees every number of `c`.
+fn _mhr_close(c: *MuharrirReal): i64 { return _muharrir_region_drop(_mhr_mem(c)); }
+
+# The region inside `c`.
+#must_use
+fn _mhr_mem(c: *MuharrirReal): *MuharrirRegion {
+    var p = c;
+    return p + offsetof(MuharrirReal, mem);
+}
+
+# `words` words of c's memory, or 0 with `c.code` set.
+fn _mhr_words(c: *MuharrirReal, words): i64 {
+    if (c.code != 0) { return 0; }
+    var p = _muharrir_region_alloc(_mhr_mem(c), 8 * words);
+    if (p == 0) { c.code = MUHARRIR_ERR_OUT_OF_MEMORY; }
+    return p;
+}
+
+# Asks for more bits, or on the last pass gives up. Returns 0.
+fn _mhr_need(c: *MuharrirReal): i64 {
+    if (c.code != 0) { return 0; }
+    c.code = _MHR_RETRY;
+    if (c.last == 1) { c.code = MUHARRIR_ERR_EXPR_UNRESOLVED; }
+    return 0;
+}
+
+# Stops the pass with a value of sign `s` past every f64. Returns 0.
+fn _mhr_overflow(c: *MuharrirReal, s): i64 {
+    if (c.code != 0) { return 0; }
+    c.code = _MHR_HUGE;
+    c.huge = s;
+    return 0;
+}
+
+#must_use
+#pure
+fn _mhr_min(a, b): i64 {
+    if (a < b) { return a; }
+    return b;
+}
+
+# ── naturals ────────────────────────────────────────────────────────────────────────────────────────────────────────
+# A natural is the address of its number of limbs, with the limbs after it, least first and the last not 0. Zero has
+# none. A natural is never changed once it is made.
+
+# The bits of x ≥ 0: 0 for 0.
+#must_use
+fn _mhr_bitlen(x): i64 {
+    var n = 0;
+    if (x >= 0x100000000) { n = 32; x = x >> 32; }
+    if (x >= 0x10000) { n = n + 16; x = x >> 16; }
+    if (x >= 0x100) { n = n + 8; x = x >> 8; }
+    if (x >= 0x10) { n = n + 4; x = x >> 4; }
+    if (x >= 4) { n = n + 2; x = x >> 2; }
+    if (x >= 2) { return n + 2; }
+    return n + x;
+}
+
+# Room for a natural of `n` limbs.
+fn _mhr_nat(c: *MuharrirReal, n): i64 {
+    var a = _mhr_words(c, n + 1);
+    if (a != 0) { store64(a, 0); }
+    return a;
+}
+
+# Gives `a` its first `n` limbs, less the zeros at their end. Returns a.
+fn _mhr_nat_trim(a, n): i64 {
+    while (n > 0 && load64(a + 8 * n) == 0) { n = n - 1; }
+    store64(a, n);
+    return a;
+}
+
+# The natural x, 0 ≤ x.
+fn _mhr_nat_of(c: *MuharrirReal, x): i64 {
+    var a = _mhr_nat(c, 3);
+    if (a == 0) { return 0; }
+    store64(a + 8, x & _MHR_MASK);
+    store64(a + 16, (x >> 28) & _MHR_MASK);
+    store64(a + 24, x >> 56);
+    return _mhr_nat_trim(a, 3);
+}
+
+# How many bits `a` has.
+#must_use
+fn _mhr_nat_bits(a): i64 {
+    var n = load64(a);
+    if (n == 0) { return 0; }
+    return _MHR_W * (n - 1) + _mhr_bitlen(load64(a + 8 * n));
+}
+
+# 1 when `a` is 1.
+#must_use
+fn _mhr_nat_is_one(a): i64 { return load64(a) == 1 && load64(a + 8) == 1; }
+
+# −1, 0 or 1 as a is below, equal to or above b.
+#must_use
+fn _mhr_nat_cmp(a, b): i64 {
+    var n = load64(a);
+    if (n != load64(b)) {
+        if (n < load64(b)) { return -1; }
+        return 1;
+    }
+    while (n > 0) {
+        var x = load64(a + 8 * n);
+        var y = load64(b + 8 * n);
+        if (x < y) { return -1; }
+        if (x > y) { return 1; }
+        n = n - 1;
+    }
+    return 0;
+}
+
+# a + b.
+fn _mhr_nat_add(c: *MuharrirReal, a, b): i64 {
+    if (a == 0 || b == 0) { return 0; }
+    if (load64(a) < load64(b)) {
+        var t = a;
+        a = b;
+        b = t;
+    }
+    var n = load64(a);
+    var m = load64(b);
+    var r = _mhr_nat(c, n + 1);
+    if (r == 0) { return 0; }
+    var k = 1;
+    var carry = 0;
+    while (k <= n) {
+        var x = load64(a + 8 * k) + carry;
+        if (k <= m) { x = x + load64(b + 8 * k); }
+        store64(r + 8 * k, x & _MHR_MASK);
+        carry = x >> 28;
+        k = k + 1;
+    }
+    store64(r + 8 * k, carry);
+    return _mhr_nat_trim(r, n + 1);
+}
+
+# a − b, for b ≤ a.
+fn _mhr_nat_sub(c: *MuharrirReal, a, b): i64 {
+    if (a == 0 || b == 0) { return 0; }
+    var n = load64(a);
+    var r = _mhr_nat(c, n);
+    if (r == 0) { return 0; }
+    memcpy(r + 8, a + 8, 8 * n);
+    return _mhr_nat_trim(r, _mhr_limbs_sub(r + 8, n, b + 8, load64(b)));
+}
+
+# Takes the `m` limbs at b from the `n` at a, where they are not more. Returns n.
+fn _mhr_limbs_sub(a, n, b, m): i64 {
+    var k = 0;
+    var borrow = 0;
+    while (k < m || (borrow != 0 && k < n)) {
+        var x = load64(a + 8 * k) - borrow;
+        if (k < m) { x = x - load64(b + 8 * k); }
+        borrow = 0;
+        if (x < 0) {
+            x = x + _MHR_BASE;
+            borrow = 1;
+        }
+        store64(a + 8 * k, x);
+        k = k + 1;
+    }
+    return n;
+}
+
+# a·b, by columns.
+fn _mhr_nat_mul(c: *MuharrirReal, a, b): i64 {
+    if (a == 0 || b == 0) { return 0; }
+    var an = load64(a);
+    var bn = load64(b);
+    var r = _mhr_nat(c, an + bn);
+    if (r == 0) { return 0; }
+    if (an == 0 || bn == 0) { return r; }
+    var acc = 0;
+    var k = 0;
+    while (k < an + bn - 1) {
+        var i = 0;
+        if (k >= bn) { i = k - bn + 1; }
+        var last = k;
+        if (last >= an) { last = an - 1; }
+        var low, over = _mhr_columns(acc, a + 8 + 8 * i, b + 8 + 8 * (k - i), last - i + 1);
+        store64(r + 8 + 8 * k, low);
+        acc = over;
+        k = k + 1;
+    }
+    store64(r + 8 + 8 * k, acc);
+    return _mhr_nat_trim(r, an + bn);
+}
+
+# acc < 2^56 and the `n` products of the limbs from p up with those from q down: the sum's low limb, and the rest.
+fn _mhr_columns(acc, p, q, n): (i64, i64) {
+    var over = 0;
+    while (n > 240) {
+        acc = _mhr_column(acc, p, q, 240);
+        over = over + (acc >> 28);
+        acc = acc & _MHR_MASK;
+        p = p + 1920;
+        q = q - 1920;
+        n = n - 240;
+    }
+    acc = _mhr_column(acc, p, q, n);
+    return (acc & _MHR_MASK, over + (acc >> 28));
+}
+
+# acc and as many as 240 of those products.
+#must_use
+fn _mhr_column(acc, p, q, n): i64 {
+    while (n >= 4) {
+        acc = acc + load64(p) * load64(q) + load64(p + 8) * load64(q - 8)
+        + load64(p + 16) * load64(q - 16) + load64(p + 24) * load64(q - 24);
+        p = p + 32;
+        q = q - 32;
+        n = n - 4;
+    }
+    while (n > 0) {
+        acc = acc + load64(p) * load64(q);
+        p = p + 8;
+        q = q - 8;
+        n = n - 1;
+    }
+    return acc;
+}
+
+# a·m + x, for m and x below 2^28.
+fn _mhr_nat_muladd(c: *MuharrirReal, a, m, x): i64 {
+    if (a == 0) { return 0; }
+    var n = load64(a);
+    var r = _mhr_nat(c, n + 1);
+    if (r == 0) { return 0; }
+    var k = 1;
+    while (k <= n) {
+        x = x + load64(a + 8 * k) * m;
+        store64(r + 8 * k, x & _MHR_MASK);
+        x = x >> 28;
+        k = k + 1;
+    }
+    store64(r + 8 * k, x);
+    return _mhr_nat_trim(r, n + 1);
+}
+
+# a·2^k, for k ≥ 0.
+fn _mhr_nat_shl(c: *MuharrirReal, a, k): i64 {
+    if (a == 0) { return 0; }
+    var n = load64(a);
+    if (k == 0 || n == 0) { return a; }
+    var whole = k / _MHR_W;
+    var r = _mhr_nat(c, n + whole + 1);
+    if (r == 0) { return 0; }
+    var i = 1;
+    while (i <= whole) {
+        store64(r + 8 * i, 0);
+        i = i + 1;
+    }
+    _mhr_limbs_shl(r + 8 + 8 * whole, a + 8, n, k - whole * _MHR_W);
+    return _mhr_nat_trim(r, n + whole + 1);
+}
+
+# Puts the `n` limbs at a times 2^s, s < 28, into the n + 1 at r.
+fn _mhr_limbs_shl(r, a, n, s): i64 {
+    var k = 0;
+    var x = 0;
+    while (k < n) {
+        x = x | (load64(a + 8 * k) << s);
+        store64(r + 8 * k, x & _MHR_MASK);
+        x = x >> 28;
+        k = k + 1;
+    }
+    store64(r + 8 * n, x);
+    return 0;
+}
+
+# a/2^k rounded down, for k ≥ 0.
+fn _mhr_nat_shr(c: *MuharrirReal, a, k): i64 {
+    if (a == 0) { return 0; }
+    var whole = k / _MHR_W;
+    var n = load64(a) - whole;
+    if (k == 0) { return a; }
+    if (n <= 0) { return _mhr_nat(c, 0); }
+    var r = _mhr_nat(c, n);
+    if (r == 0) { return 0; }
+    _mhr_limbs_shr(r + 8, a + 8 + 8 * whole, n, k - whole * _MHR_W);
+    return _mhr_nat_trim(r, n);
+}
+
+# Puts the `n` limbs at a over 2^s, s < 28, into the n at r, which may be a itself or below it.
+fn _mhr_limbs_shr(r, a, n, s): i64 {
+    var k = 0;
+    while (k < n) {
+        var x = load64(a + 8 * k);
+        if (k + 1 < n) { x = x | (load64(a + 8 * k + 8) << 28); }
+        store64(r + 8 * k, (x >> s) & _MHR_MASK);
+        k = k + 1;
+    }
+    return 0;
+}
+
+# How many zeros a > 0 ends in, in binary.
+#must_use
+fn _mhr_nat_zeros(a): i64 {
+    var k = 1;
+    while (load64(a + 8 * k) == 0) { k = k + 1; }
+    var x = load64(a + 8 * k);
+    var n = _MHR_W * (k - 1);
+    while ((x & 1) == 0) {
+        x = x >> 1;
+        n = n + 1;
+    }
+    return n;
+}
+
+# 1 when a is not a multiple of 2^k.
+#must_use
+fn _mhr_nat_dropped(a, k): i64 { return load64(a) > 0 && _mhr_nat_zeros(a) < k; }
+
+# The first `want` bits of a, want ≤ 56, or all of a when it has no more.
+#must_use
+fn _mhr_nat_lead(a, want): i64 {
+    var n = load64(a);
+    var have = _mhr_nat_bits(a);
+    var x = 0;
+    var got = 0;                                  # the bits of a in x
+    while (n > 0 && got < want) {
+        var bits = _MHR_W;
+        if (got == 0) { bits = _mhr_bitlen(load64(a + 8 * n)); }
+        var take = bits;
+        if (got + take > want) { take = want - got; }
+        x = (x << take) | (load64(a + 8 * n) >> (bits - take));
+        got = got + take;
+        n = n - 1;
+    }
+    return x;
+}
+
+# a/b rounded down, for b > 0, with the remainder at `rem` unless that is 0. (Knuth, TAOCP 2, 4.3.1, algorithm D.)
+fn _mhr_nat_div(c: *MuharrirReal, a, b, rem): i64 {
+    if (a == 0 || b == 0) { return 0; }
+    if (_mhr_nat_cmp(a, b) < 0) {
+        if (rem != 0) { store64(rem, a); }
+        return _mhr_nat(c, 0);
+    }
+    var n = load64(b);
+    var m = load64(a) - n;
+    var q = _mhr_nat(c, m + 1);
+    var u = _mhr_words(c, load64(a) + 1);
+    var v = _mhr_words(c, n + 1);
+    if (q == 0 || u == 0 || v == 0) { return 0; }
+    var s = _MHR_W - _mhr_bitlen(load64(b + 8 * n));
+    _mhr_limbs_shl(u, a + 8, load64(a), s);
+    _mhr_limbs_shl(v, b + 8, n, s);
+    var v1 = load64(v + 8 * (n - 1));
+    var v2 = 0;
+    if (n > 1) { v2 = load64(v + 8 * (n - 2)); }
+    var j = m;
+    while (j >= 0) {
+        var at = u + 8 * j;
+        var x = (load64(at + 8 * n) << 28) | load64(at + 8 * (n - 1));
+        var g = x / v1;
+        var r = x - g * v1;
+        var next = 0;
+        if (n > 1) { next = load64(at + 8 * (n - 2)); }
+        while (r < _MHR_BASE && (g >= _MHR_BASE || g * v2 > ((r << 28) | next))) {
+            g = g - 1;
+            r = r + v1;
+        }
+        if (_mhr_limbs_submul(at, v, n, g) != 0) {
+            g = g - 1;
+            _mhr_limbs_addback(at, v, n);
+        }
+        store64(q + 8 + 8 * j, g);
+        j = j - 1;
+    }
+    if (rem != 0) {
+        var out = _mhr_nat(c, n);
+        if (out == 0) { return 0; }
+        _mhr_limbs_shr(out + 8, u, n, s);
+        store64(rem, _mhr_nat_trim(out, n));
+    }
+    return _mhr_nat_trim(q, m + 1);
+}
+
+# Takes g times the `n` limbs at v from the n + 1 at u. Returns 1 when that was more than they hold.
+fn _mhr_limbs_submul(u, v, n, g): i64 {
+    var k = 0;
+    var carry = 0;
+    while (k < n) {
+        var p = g * load64(v + 8 * k) + carry;
+        carry = p >> 28;
+        var x = load64(u + 8 * k) - (p & _MHR_MASK);
+        if (x < 0) {
+            x = x + _MHR_BASE;
+            carry = carry + 1;
+        }
+        store64(u + 8 * k, x);
+        k = k + 1;
+    }
+    var y = load64(u + 8 * n) - carry;
+    store64(u + 8 * n, y & _MHR_MASK);
+    return y < 0;
+}
+
+# Adds the `n` limbs at v to the n + 1 at u, the carry out of them dropped.
+fn _mhr_limbs_addback(u, v, n): i64 {
+    var k = 0;
+    var x = 0;
+    while (k < n) {
+        x = x + load64(u + 8 * k) + load64(v + 8 * k);
+        store64(u + 8 * k, x & _MHR_MASK);
+        x = x >> 28;
+        k = k + 1;
+    }
+    store64(u + 8 * n, (load64(u + 8 * n) + x) & _MHR_MASK);
+    return 0;
+}
+
+# The greatest common divisor of the odd naturals a and b: subtract and halve, in place.
+fn _mhr_nat_gcd(c: *MuharrirReal, a, b): i64 {
+    if (a == 0 || b == 0) { return 0; }
+    var x = _mhr_nat(c, load64(a));
+    var y = _mhr_nat(c, load64(b));
+    if (x == 0 || y == 0) { return 0; }
+    memcpy(x, a, 8 * load64(a) + 8);
+    memcpy(y, b, 8 * load64(b) + 8);
+    loop {
+        var side = _mhr_nat_cmp(x, y);
+        if (side == 0) { return x; }
+        if (side < 0) {
+            var t = x;
+            x = y;
+            y = t;
+        }
+        _mhr_nat_trim(x, _mhr_limbs_sub(x + 8, load64(x), y + 8, load64(y)));
+        var k = _mhr_nat_zeros(x);
+        var whole = k / _MHR_W;
+        var n = load64(x) - whole;
+        _mhr_limbs_shr(x + 8, x + 8 + 8 * whole, n, k - whole * _MHR_W);
+        _mhr_nat_trim(x, n);
+    }
+    return 0;
+}
+
+# √a rounded down, by Newton's iteration from above.
+fn _mhr_nat_sqrt(c: *MuharrirReal, a): i64 {
+    if (a == 0) { return 0; }
+    if (load64(a) == 0) { return a; }
+    var one = _mhr_nat_of(c, 1);
+    var x = _mhr_nat_shl(c, one, (_mhr_nat_bits(a) + 1) / 2);
+    loop {
+        var y = _mhr_nat_shr(c, _mhr_nat_add(c, x, _mhr_nat_div(c, a, x, 0)), 1);
+        if (y == 0) { return 0; }
+        if (_mhr_nat_cmp(y, x) >= 0) { return x; }
+        x = y;
+    }
+    return 0;
+}
+
+# a^k, for k ≥ 0.
+fn _mhr_nat_pow(c: *MuharrirReal, a, k): i64 {
+    var r = _mhr_nat_of(c, 1);
+    while (k > 0 && r != 0) {
+        if ((k & 1) == 1) { r = _mhr_nat_mul(c, r, a); }
+        k = k >> 1;
+        if (k > 0) { a = _mhr_nat_mul(c, a, a); }
+    }
+    return r;
+}
+
+# ── radii ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+# A magnitude is m·2^e with 2^29 ≤ m ≤ 2^30, or m = 0. Unless a name says otherwise, each result is no less than the
+# exact one.
+
+# m·2^e for any 0 ≤ m < 2^62.
+#must_use
+fn _mhr_mag(m, e): (i64, i64) {
+    if (m == 0) { return (0, 0); }
+    var k = _mhr_bitlen(m) - 30;
+    if (k <= 0) { return (m << (0 - k), e + k); }
+    return ((m >> k) + 1, e + k);
+}
+
+# A + B.
+#must_use
+fn _mhr_mag_add(am, ae, bm, be): (i64, i64) {
+    if (am == 0) { return (bm, be); }
+    if (bm == 0) { return (am, ae); }
+    if (ae < be) { return _mhr_mag_add(bm, be, am, ae); }
+    var part = 0;
+    if (ae - be < 40) { part = bm >> (ae - be); }
+    var m, e = _mhr_mag(am + part + 1, ae);
+    return (m, e);
+}
+
+# A·B.
+#must_use
+fn _mhr_mag_mul(am, ae, bm, be): (i64, i64) {
+    var m, e = _mhr_mag(am * bm, ae + be);
+    return (m, e);
+}
+
+# A/B, for a B > 0 that is no more than the exact one.
+#must_use
+fn _mhr_mag_div(am, ae, bm, be): (i64, i64) {
+    if (am == 0) { return (0, 0); }
+    var m, e = _mhr_mag((am << 30) / bm + 1, ae - 30 - be);
+    return (m, e);
+}
+
+# A − B or 0, and no more than the exact one, for an A that is no more and a B that is no less than theirs.
+#must_use
+fn _mhr_mag_less(am, ae, bm, be): (i64, i64) {
+    if (bm == 0) { return (am, ae); }
+    if (am == 0 || be > ae) { return (0, 0); }
+    var part = 0;
+    if (ae - be < 40) { part = bm >> (ae - be); }
+    var m = am - part - 1;
+    if (m <= 0) { return (0, 0); }
+    var k = 30 - _mhr_bitlen(m);
+    return (m << k, ae - k);
+}
+
+# The natural n times 2^e.
+#must_use
+fn _mhr_mag_nat(n, e): (i64, i64) {
+    var bits = _mhr_nat_bits(n);
+    var x = _mhr_nat_lead(n, 30);
+    if (bits <= 30) {
+        var m, f = _mhr_mag(x, e);
+        return (m, f);
+    }
+    return (x + 1, e + bits - 30);
+}
+
+# The same, no more than the exact one.
+#must_use
+fn _mhr_mag_nat_low(n, e): (i64, i64) {
+    var bits = _mhr_nat_bits(n);
+    if (bits == 0) { return (0, 0); }
+    var x = _mhr_nat_lead(n, 30);
+    if (bits <= 30) { return (x << (30 - bits), e + bits - 30); }
+    return (x, e + bits - 30);
+}
+
+# ── numbers ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The address p as a number's.
+#must_use
+fn _mhr_as_num(p): *MuharrirNum { return p; }
+
+fn _mhr_num(c: *MuharrirReal, ball, s, n, d, e, rm, re): *MuharrirNum {
+    if (n == 0) { return 0; }
+    var v: *MuharrirNum = _mhr_as_num(_mhr_words(c, 7));
+    if (v == 0) { return 0; }
+    v.ball = ball;
+    v.s = s;
+    v.n = n;
+    v.d = d;
+    v.e = e;
+    v.rm = rm;
+    v.re = re;
+    return v;
+}
+
+# The integer x.
+fn _mhr_int(c: *MuharrirReal, x): *MuharrirNum {
+    var s = 1;
+    if (x < 0) {
+        s = -1;
+        x = 0 - x;
+    }
+    return _mhr_rat(c, s, _mhr_nat_of(c, x), 0, 0);
+}
+
+# The rational s·(n/d)·2^e, for d > 0, or d = 0 for 1.
+fn _mhr_rat(c: *MuharrirReal, s, n, d, e): *MuharrirNum {
+    if (n == 0 || c.code != 0) { return 0; }
+    if (load64(n) == 0) { return _mhr_num(c, 0, 0, n, 0, 0, 0, 0); }
+    var k = _mhr_nat_zeros(n);
+    n = _mhr_nat_shr(c, n, k);
+    e = e + k;
+    if (d != 0) {
+        k = _mhr_nat_zeros(d);
+        d = _mhr_nat_shr(c, d, k);
+        e = e - k;
+        if (n == 0 || d == 0) { return 0; }
+        var g = _mhr_nat_gcd(c, n, d);
+        if (g == 0) { return 0; }
+        if (_mhr_nat_is_one(g) == 0) {
+            n = _mhr_nat_div(c, n, g, 0);
+            d = _mhr_nat_div(c, d, g, 0);
+            if (n == 0 || d == 0) { return 0; }
+        }
+        if (_mhr_nat_is_one(d) == 1) { d = 0; }
+    }
+    var v = _mhr_num(c, 0, s, n, d, e, 0, 0);
+    if (v == 0) { return 0; }
+    if (_mhr_nat_bits(n) > _MHR_CAP) { return _mhr_ball_of(c, v); }
+    if (d != 0) {
+        if (_mhr_nat_bits(d) > _MHR_CAP) { return _mhr_ball_of(c, v); }
+    }
+    return _mhr_seen(c, v);
+}
+
+# v itself, its exponent noted unless v may be zero: past 2^40 it is an overflow, and below −2^40 a ball about zero.
+fn _mhr_seen(c: *MuharrirReal, v: *MuharrirNum): *MuharrirNum {
+    if (v == 0 || c.code != 0) { return 0; }
+    if (load64(v.n) == 0) { return v; }
+    var top = _mhr_top(v);
+    if (top > _MHR_FAR) { return _mhr_overflow(c, v.s); }
+    if (top < -_MHR_FAR) {
+        var m, e = _mhr_mag_nat(v.n, v.e);        # n/d < n, and d has at most _MHR_CAP bits or so
+        m, e = _mhr_mag_add(m, e, v.rm, v.re);
+        c.low = -_MHR_FAR;
+        return _mhr_num(c, 1, 0, _mhr_nat(c, 0), 0, 0, m, e);
+    }
+    if (top > c.top) { c.top = top; }
+    if (top < c.low && (v.rm == 0 || v.re + 31 < top)) { c.low = top; }
+    return v;
+}
+
+# The k with 2^(k−1) ≤ |v| < 2^k or, for a fraction, within a factor 2 of that; a ball's is its centre's. v is not 0.
+#must_use
+fn _mhr_top(v: *MuharrirNum): i64 {
+    var top = v.e + _mhr_nat_bits(v.n);
+    if (v.d != 0) { top = top - _mhr_nat_bits(v.d) + 1; }
+    return top;
+}
+
+# A number too small to follow: zero, give or take 2^(−2^40).
+fn _mhr_speck(c: *MuharrirReal): *MuharrirNum {
+    c.low = -_MHR_FAR;
+    return _mhr_num(c, 1, 0, _mhr_nat(c, 0), 0, 0, 1, -_MHR_FAR);
+}
+
+# The ball about s·n·2^e of radius rm·2^re, its centre cut to c.prec bits.
+fn _mhr_ball(c: *MuharrirReal, s, n, e, rm, re): *MuharrirNum {
+    if (n == 0 || c.code != 0) { return 0; }
+    var k = _mhr_nat_bits(n) - c.prec;
+    if (k > 0) {
+        if (_mhr_nat_dropped(n, k) == 1) {
+            var um, ue = _mhr_mag(1, e + k);
+            rm, re = _mhr_mag_add(rm, re, um, ue);
+        }
+        n = _mhr_nat_shr(c, n, k);
+        e = e + k;
+        if (n == 0) { return 0; }
+    }
+    if (load64(n) == 0) { s = 0; }
+    return _mhr_seen(c, _mhr_num(c, 1, s, n, 0, e, rm, re));
+}
+
+# v as a ball at c.prec bits.
+fn _mhr_ball_of(c: *MuharrirReal, v: *MuharrirNum): *MuharrirNum {
+    if (v == 0 || c.code != 0) { return 0; }
+    if (v.ball == 1) { return v; }
+    if (v.d == 0) { return _mhr_ball(c, v.s, v.n, v.e, 0, 0); }
+    var k = c.prec + 4 + _mhr_nat_bits(v.d) - _mhr_nat_bits(v.n);
+    if (k < 0) { k = 0; }
+    var q = _mhr_nat_div(c, _mhr_nat_shl(c, v.n, k), v.d, 0);
+    var um, ue = _mhr_mag(1, v.e - k);
+    return _mhr_ball(c, v.s, q, v.e - k, um, ue);
+}
+
+# −v.
+fn _mhr_neg(c: *MuharrirReal, v: *MuharrirNum): *MuharrirNum {
+    if (v == 0) { return 0; }
+    return _mhr_num(c, v.ball, 0 - v.s, v.n, v.d, v.e, v.rm, v.re);
+}
+
+# v·2^k.
+fn _mhr_scale(c: *MuharrirReal, v: *MuharrirNum, k): *MuharrirNum {
+    if (v == 0) { return 0; }
+    return _mhr_seen(c, _mhr_num(c, v.ball, v.s, v.n, v.d, v.e + k, v.rm, v.re + k));
+}
+
+# s·a + t·b for naturals, as a sign and a natural.
+fn _mhr_signed(c: *MuharrirReal, s, a, t, b): (i64, i64) {
+    if (a == 0 || b == 0) { return (0, 0); }
+    if (s == t) { return (s, _mhr_nat_add(c, a, b)); }
+    var side = _mhr_nat_cmp(a, b);
+    if (side >= 0) { return (s, _mhr_nat_sub(c, a, b)); }
+    return (t, _mhr_nat_sub(c, b, a));
+}
+
+# a·2^k rounded down, for any k.
+fn _mhr_nat_move(c: *MuharrirReal, a, k): i64 {
+    if (k >= 0) { return _mhr_nat_shl(c, a, k); }
+    return _mhr_nat_shr(c, a, 0 - k);
+}
+
+# x + y.
+fn _mhr_add(c: *MuharrirReal, x: *MuharrirNum, y: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || y == 0 || c.code != 0) { return 0; }
+    if (x.ball == 0 && x.s == 0) { return y; }
+    if (y.ball == 0 && y.s == 0) { return x; }
+    if (x.ball == 0 && y.ball == 0) {
+        var apart = x.e - y.e;
+        if (apart < 4 * _MHR_CAP && apart > -4 * _MHR_CAP) { return _mhr_add_exact(c, x, y); }
+    }
+    var a: *MuharrirNum = _mhr_ball_of(c, x);
+    var b: *MuharrirNum = _mhr_ball_of(c, y);
+    if (a == 0 || b == 0) { return 0; }
+    var rm, re = _mhr_mag_add(a.rm, a.re, b.rm, b.re);
+    if (load64(a.n) == 0) { return _mhr_ball(c, b.s, b.n, b.e, rm, re); }
+    if (load64(b.n) == 0) { return _mhr_ball(c, a.s, a.n, a.e, rm, re); }
+    # The exponent both are brought to: the lower of the two, or as low as the larger one's last bits.
+    var at = a.e;
+    if (b.e < at) { at = b.e; }
+    var top = _mhr_top(a);
+    if (_mhr_top(b) > top) { top = _mhr_top(b); }
+    if (top - c.prec - 8 > at) { at = top - c.prec - 8; }
+    var um, ue = _mhr_mag(1, at);
+    if (a.e < at) { rm, re = _mhr_mag_add(rm, re, um, ue); }
+    if (b.e < at) { rm, re = _mhr_mag_add(rm, re, um, ue); }
+    var s, n = _mhr_signed(c, a.s, _mhr_nat_move(c, a.n, a.e - at), b.s, _mhr_nat_move(c, b.n, b.e - at));
+    return _mhr_ball(c, s, n, at, rm, re);
+}
+
+# x + y for two rationals.
+fn _mhr_add_exact(c: *MuharrirReal, x: *MuharrirNum, y: *MuharrirNum): *MuharrirNum {
+    var at = x.e;
+    if (y.e < at) { at = y.e; }
+    var a = _mhr_nat_shl(c, x.n, x.e - at);
+    var b = _mhr_nat_shl(c, y.n, y.e - at);
+    var d = x.d;
+    if (y.d != 0) {
+        a = _mhr_nat_mul(c, a, y.d);
+        d = y.d;
+    }
+    if (x.d != 0) { b = _mhr_nat_mul(c, b, x.d); }
+    if (x.d != 0 && y.d != 0) {
+        d = _mhr_nat_mul(c, x.d, y.d);
+        if (d == 0) { return 0; }
+    }
+    var s, n = _mhr_signed(c, x.s, a, y.s, b);
+    return _mhr_rat(c, s, n, d, at);
+}
+
+# x − y.
+fn _mhr_sub(c: *MuharrirReal, x, y): *MuharrirNum { return _mhr_add(c, x, _mhr_neg(c, y)); }
+
+# x·y.
+fn _mhr_mul(c: *MuharrirReal, x: *MuharrirNum, y: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || y == 0 || c.code != 0) { return 0; }
+    if (x.ball == 0 && x.s == 0) { return x; }
+    if (y.ball == 0 && y.s == 0) { return y; }
+    if (x.ball == 0 && y.ball == 0) {
+        var d = x.d;
+        if (d == 0) { d = y.d; }
+        if (x.d != 0 && y.d != 0) {
+            d = _mhr_nat_mul(c, x.d, y.d);
+            if (d == 0) { return 0; }
+        }
+        return _mhr_rat(c, x.s * y.s, _mhr_nat_mul(c, x.n, y.n), d, x.e + y.e);
+    }
+    var a: *MuharrirNum = _mhr_ball_of(c, x);
+    var b: *MuharrirNum = _mhr_ball_of(c, y);
+    if (a == 0 || b == 0) { return 0; }
+    var am, ae = _mhr_mag_nat(a.n, a.e);
+    var bm, be = _mhr_mag_nat(b.n, b.e);
+    # |x·y − a·b| ≤ |a|·rb + (|b| + rb)·ra
+    var rm, re = _mhr_mag_mul(am, ae, b.rm, b.re);
+    bm, be = _mhr_mag_add(bm, be, b.rm, b.re);
+    var tm, te = _mhr_mag_mul(bm, be, a.rm, a.re);
+    rm, re = _mhr_mag_add(rm, re, tm, te);
+    return _mhr_ball(c, a.s * b.s, _mhr_nat_mul(c, a.n, b.n), a.e + b.e, rm, re);
+}
+
+# x/y, for a y whose sign is known and not 0.
+fn _mhr_div(c: *MuharrirReal, x: *MuharrirNum, y: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || y == 0 || c.code != 0) { return 0; }
+    if (x.ball == 0 && x.s == 0) { return x; }
+    if (x.ball == 0 && y.ball == 0) {
+        var n = x.n;
+        var d = y.n;
+        if (y.d != 0) { n = _mhr_nat_mul(c, n, y.d); }
+        if (x.d != 0) { d = _mhr_nat_mul(c, d, x.d); }
+        if (n == 0 || d == 0) { return 0; }
+        return _mhr_rat(c, x.s * y.s, n, d, x.e - y.e);
+    }
+    var a: *MuharrirNum = _mhr_ball_of(c, x);
+    var b: *MuharrirNum = _mhr_ball_of(c, y);
+    if (a == 0 || b == 0) { return 0; }
+    var bm, be = _mhr_mag_nat_low(b.n, b.e);
+    var lm, le = _mhr_mag_less(bm, be, b.rm, b.re);
+    if (lm == 0) { return _mhr_need(c); }
+    var k = c.prec + 4 + _mhr_nat_bits(b.n) - _mhr_nat_bits(a.n);
+    if (k < 0) { k = 0; }
+    var q = _mhr_nat_div(c, _mhr_nat_shl(c, a.n, k), b.n, 0);
+    if (q == 0) { return 0; }
+    var at = a.e - b.e - k;
+    # |x/y − a/b| ≤ (|a/b|·rb + ra)/(|b| − rb), and a/b is within a unit of q
+    var um, ue = _mhr_mag(1, at);
+    var qm, qe = _mhr_mag_nat(q, at);
+    qm, qe = _mhr_mag_add(qm, qe, um, ue);
+    var rm, re = _mhr_mag_mul(qm, qe, b.rm, b.re);
+    rm, re = _mhr_mag_add(rm, re, a.rm, a.re);
+    rm, re = _mhr_mag_div(rm, re, lm, le);
+    rm, re = _mhr_mag_add(rm, re, um, ue);
+    return _mhr_ball(c, a.s * b.s, q, at, rm, re);
+}
+
+# ── what a number is ────────────────────────────────────────────────────────────────────────────────────────────────
+
+# 1 on the last pass when v's radius is so small that a choice takes it for none: 2^-_MHR_TINY of the smallest number
+# met, and never when that is too small to follow.
+#must_use
+fn _mhr_is_tiny(c: *MuharrirReal, v: *MuharrirNum): i64 {
+    if (c.last == 0) { return 0; }
+    return v.rm == 0 || (c.low >= -_MHR_TOP && v.re + 31 < c.low - _MHR_TINY);
+}
+
+# The sign of v. A ball that holds zero is zero if its radius is tiny; otherwise more bits are asked for, and the 0
+# returned means nothing.
+fn _mhr_sign(c: *MuharrirReal, v: *MuharrirNum): i64 {
+    if (v == 0 || c.code != 0) { return 0; }
+    if (v.ball == 0 || v.rm == 0) { return v.s; }
+    var m, e = _mhr_mag_nat_low(v.n, v.e);
+    m, e = _mhr_mag_less(m, e, v.rm, v.re);
+    if (m > 0) { return v.s; }
+    if (_mhr_is_tiny(c, v) == 1) { return 0; }
+    return _mhr_need(c);
+}
+
+# The sign of x − y. The difference is no number of the expression's, so it is not noted as one met.
+fn _mhr_cmp(c: *MuharrirReal, x, y): i64 {
+    var top = c.top;
+    var low = c.low;
+    var d = _mhr_sub(c, x, y);
+    c.top = top;
+    c.low = low;
+    return _mhr_sign(c, d);
+}
+
+# |v|: a ball that holds zero gives one that holds |v|.
+fn _mhr_abs(c: *MuharrirReal, v: *MuharrirNum): *MuharrirNum {
+    if (v == 0) { return 0; }
+    if (v.s >= 0) { return v; }
+    return _mhr_neg(c, v);
+}
+
+# The two ends of v, as rationals. They are not noted as numbers met: a radius says nothing of the expression.
+fn _mhr_ends(c: *MuharrirReal, v: *MuharrirNum): (i64, i64) {
+    if (v == 0 || c.code != 0) { return (0, 0); }
+    if (v.ball == 0) { return (v, v); }
+    # A radius far below the centre's last bit is taken up to it, so that the ends stay short.
+    var rm = v.rm;
+    var re = v.re;
+    if (rm != 0 && load64(v.n) > 0 && re + 30 < v.e - 900) {
+        rm = 1;
+        re = v.e - 900;
+    }
+    var top = c.top;
+    var low = c.low;
+    var mid: *MuharrirNum = _mhr_rat(c, v.s, v.n, 0, v.e);
+    var lo: *MuharrirNum = mid;
+    var hi: *MuharrirNum = mid;
+    if (rm != 0 && mid != 0) {
+        hi = _mhr_rat(c, 1, _mhr_nat_of(c, rm), 0, re);
+        lo = _mhr_neg(c, hi);
+        if (mid.s != 0 && lo != 0) {
+            lo = _mhr_add_exact(c, mid, lo);
+            hi = _mhr_add_exact(c, mid, hi);
+        }
+    }
+    c.top = top;
+    c.low = low;
+    return (lo, hi);
+}
+
+# The ball that holds everything from the rational lo to the rational hi. Only the ball is noted as a number met: half
+# of hi − lo is a radius, and noting it would leave no radius tiny beside the smallest number met.
+fn _mhr_hull(c: *MuharrirReal, lo, hi): *MuharrirNum {
+    if (lo == 0 || hi == 0 || c.code != 0) { return 0; }
+    var top = c.top;
+    var low = c.low;
+    var half: *MuharrirNum = _mhr_ball_of(c, _mhr_scale(c, _mhr_sub(c, hi, lo), -1));
+    var mid: *MuharrirNum = _mhr_ball_of(c, _mhr_scale(c, _mhr_add(c, hi, lo), -1));
+    c.top = top;
+    c.low = low;
+    if (half == 0 || mid == 0) { return 0; }
+    var rm, re = _mhr_mag_nat(half.n, half.e);
+    rm, re = _mhr_mag_add(rm, re, half.rm, half.re);
+    rm, re = _mhr_mag_add(rm, re, mid.rm, mid.re);
+    return _mhr_ball(c, mid.s, mid.n, mid.e, rm, re);
+}
+
+# 1 for a rational that is an integer.
+#must_use
+fn _mhr_whole(v: *MuharrirNum): i64 { return v.ball == 0 && (v.s == 0 || (v.d == 0 && v.e >= 0)); }
+
+# The largest integer not above the rational v.
+fn _mhr_floor_exact(c: *MuharrirReal, v: *MuharrirNum): *MuharrirNum {
+    if (v == 0 || c.code != 0) { return 0; }
+    if (_mhr_whole(v) == 1) { return v; }
+    var q = 0;
+    if (v.d == 0) {
+        q = _mhr_nat_shr(c, v.n, 0 - v.e);
+    } elif (v.e >= 0) {
+        q = _mhr_nat_div(c, _mhr_nat_shl(c, v.n, v.e), v.d, 0);
+    } else {
+        q = _mhr_nat_div(c, _mhr_nat_shr(c, v.n, 0 - v.e), v.d, 0);
+    }
+    if (v.s < 0) { q = _mhr_nat_add(c, q, _mhr_nat_of(c, 1)); }           # v is no integer, so the next one down
+    return _mhr_rat(c, v.s, q, 0, 0);
+}
+
+# The largest integer not above v, a rational. On the last pass a ball that holds an integer is that integer if its
+# radius is tiny.
+fn _mhr_floor(c: *MuharrirReal, v: *MuharrirNum): *MuharrirNum {
+    if (v == 0 || c.code != 0) { return 0; }
+    if (v.ball == 0) { return _mhr_floor_exact(c, v); }
+    if (_mhr_top(v) > 4 * _MHR_CAP) { return _mhr_need(c); }
+    var lo, hi = _mhr_ends(c, v);
+    var a = _mhr_floor_exact(c, lo);
+    var b = _mhr_floor_exact(c, hi);
+    if (a == 0 || b == 0) { return 0; }
+    if (_mhr_cmp(c, a, b) == 0) { return a; }
+    if (_mhr_is_tiny(c, v) == 1) { return b; }
+    return _mhr_need(c);
+}
+
+# v as an integer, a rational, or 0 when it is not one or `c.code` is set. As for _mhr_floor, a tiny ball on the last
+# pass that holds an integer is it.
+fn _mhr_integer(c: *MuharrirReal, v: *MuharrirNum): *MuharrirNum {
+    if (v == 0 || c.code != 0) { return 0; }
+    if (v.ball == 0) {
+        if (_mhr_whole(v) == 1) { return v; }
+        return 0;
+    }
+    if (_mhr_top(v) > 4 * _MHR_CAP) { return _mhr_need(c); }
+    var lo, hi = _mhr_ends(c, v);
+    var b = _mhr_floor_exact(c, hi);
+    if (b == 0 || _mhr_cmp(c, b, lo) < 0) { return 0; }                   # no integer from lo to hi
+    if (_mhr_is_tiny(c, v) == 1) { return b; }
+    return _mhr_need(c);
+}
+
+# v towards zero. Between −1 and 1 that is 0, whatever v's sign: it need not be known.
+fn _mhr_trunc(c: *MuharrirReal, v: *MuharrirNum): *MuharrirNum {
+    if (v == 0 || c.code != 0) { return 0; }
+    if (v.ball == 1 && (load64(v.n) == 0 || _mhr_top(v) <= 1)) {
+        var one = _mhr_int(c, 1);
+        var lo, hi = _mhr_ends(c, v);
+        if (_mhr_cmp(c, hi, one) < 0 && _mhr_cmp(c, _mhr_neg(c, lo), one) < 0) { return _mhr_int(c, 0); }
+        if (c.code != 0) { return 0; }
+    }
+    if (_mhr_sign(c, v) < 0) { return _mhr_neg(c, _mhr_floor(c, _mhr_neg(c, v))); }
+    return _mhr_floor(c, v);
+}
+
+# The rational s·(n/d)·2^e as the nearest f64's bits, a tie to the even one. Past the largest it is an infinity.
+fn _mhr_nearest(c: *MuharrirReal, v: *MuharrirNum): i64 {
+    if (v == 0 || c.code != 0 || v.s == 0) { return 0; }
+    var n = v.n;
+    var e = v.e;
+    var sticky = 0;
+    if (v.d != 0) {
+        var k = 60 + _mhr_nat_bits(v.d) - _mhr_nat_bits(n);
+        if (k < 0) { k = 0; }
+        n = _mhr_nat_div(c, _mhr_nat_shl(c, n, k), v.d, 0);
+        if (n == 0) { return 0; }
+        e = e - k;
+        sticky = 1;                               # d is odd and not 1, so it never divides n·2^k
+    }
+    var bits = _mhr_nat_bits(n);
+    var m = _mhr_nat_lead(n, 56);
+    if (bits > 56) {
+        if (_mhr_nat_dropped(n, bits - 56) == 1) { sticky = 1; }
+    } else {
+        m = m << (56 - bits);
+    }
+    var ue = e + bits - 1;                        # |v| is in [2^ue, 2^(ue + 1)), and m holds its first 56 bits
+    var sign = 0;
+    if (v.s < 0) { sign = 0x8000000000000000; }
+    if (ue > 1023) { return sign | 0x7FF0000000000000; }
+    var drop = 3;
+    if (ue < -1022) { drop = 3 - 1022 - ue; }
+    if (drop > 57) { return sign; }
+    var rest = m & ((1 << drop) - 1);
+    var half = 1 << (drop - 1);
+    var r = m >> drop;
+    if (rest > half || (rest == half && (sticky == 1 || (r & 1) == 1))) { r = r + 1; }
+    if (ue >= -1022) { r = r + ((ue + 1022) << 52); }                     # r's own leading bit adds the last 1
+    return sign | r;
+}
+
+# v as the nearest f64's bits, never those of −0. Both ends of a ball must round alike. A tiny ball across the middle of
+# two neighbours is a tie, and gives the even one.
+fn _mhr_to_f64(c: *MuharrirReal, v: *MuharrirNum): i64 {
+    var lo, hi = _mhr_ends(c, v);
+    var a = _mhr_nearest(c, lo);
+    var b = _mhr_nearest(c, hi);
+    if (c.code != 0) { return 0; }
+    if (a == 0x8000000000000000) { a = 0; }
+    if (b == 0x8000000000000000) { b = 0; }
+    if (a == b) { return a; }
+    if (_mhr_is_tiny(c, v) == 0 || (a ^ b) >> 63 != 0) { return _mhr_need(c); }
+    if (a - b != 1 && b - a != 1) { return _mhr_need(c); }
+    if ((a & 1) == 0) { return a; }
+    return b;
+}
+
+# ── series ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+# These work in fixed point: `l` limbs after the point, so that dropping l limbs divides by the unit 2^-(28·l). A value
+# is an address of limbs and a count, without the leading word a natural has.
+
+# The limbs a series needs for c.prec bits: 40 bits over, past what its roundings add up to.
+#must_use
+fn _mhr_limbs_for(c: *MuharrirReal): i64 { return (c.prec + 40) / _MHR_W + 1; }
+
+# Puts a·b over 2^(28·l) at r, rounded down and at most 2 units under, and returns its count. l < 2^20.
+fn _mhr_fix_mul(r, a, an, b, bn, l): i64 {
+    if (an + bn <= l) { return 0; }
+    var k = l - 2;                                # what lies under this column is less than a unit
+    if (k < 0) { k = 0; }
+    var acc = 0;
+    var top = an + bn - 1;
+    while (k < top) {
+        var i = 0;
+        if (k >= bn) { i = k - bn + 1; }
+        var last = k;
+        if (last >= an) { last = an - 1; }
+        var low, over = _mhr_columns(acc, a + 8 * i, b + 8 * (k - i), last - i + 1);
+        if (k >= l) { store64(r + 8 * (k - l), low); }
+        acc = over;
+        k = k + 1;
+    }
+    store64(r + 8 * (k - l), acc);
+    return _mhr_fix_trim(r, k - l + 1);
+}
+
+# n without the zero limbs at the end of the n at a.
+#must_use
+fn _mhr_fix_trim(a, n): i64 {
+    while (n > 0 && load64(a + 8 * (n - 1)) == 0) { n = n - 1; }
+    return n;
+}
+
+# Puts the `n` limbs at a over d, 0 < d < 2^28, rounded down, at r, which may be a. Returns the count.
+fn _mhr_fix_div(r, a, n, d): i64 {
+    var k = n - 1;
+    var x = 0;
+    while (k >= 0) {
+        x = (x << 28) | load64(a + 8 * k);
+        var q = x / d;
+        store64(r + 8 * k, q);
+        x = x - q * d;
+        k = k - 1;
+    }
+    return _mhr_fix_trim(r, n);
+}
+
+# Adds the `n` limbs at a, times s = 1 or −1, to the natural `sum`, which keeps `room` limbs and never goes below zero.
+fn _mhr_fix_add(sum, room, a, n, s): i64 {
+    if (s < 0) { return _mhr_limbs_sub(sum + 8, room, a, n); }
+    var k = 0;
+    var x = 0;
+    while (k < n || (x != 0 && k < room)) {
+        x = x + load64(sum + 8 + 8 * k);
+        if (k < n) { x = x + load64(a + 8 * k); }
+        store64(sum + 8 + 8 * k, x & _MHR_MASK);
+        x = x >> 28;
+        k = k + 1;
+    }
+    return room;
+}
+
+# `l` + 2 limbs of zero with `whole` as the integer part, as a natural that is still to be trimmed.
+fn _mhr_fix_new(c: *MuharrirReal, l, whole): i64 {
+    var a = _mhr_nat(c, l + 2);
+    if (a == 0) { return 0; }
+    var k = 1;
+    while (k <= l + 2) {
+        store64(a + 8 * k, 0);
+        k = k + 1;
+    }
+    store64(a + 8 + 8 * l, whole);
+    return a;
+}
+
+# Three even functions of t, by their series in z = t² for |t| ≤ 1 (the third for |t| ≤ 1/2), with s the sign of z:
+#   kind 0:  Σ (s·z)^k/(2k)!        cos t, cosh t
+#   kind 1:  Σ (s·z)^k/(2k + 1)!    sin t/t, sinh t/t
+#   kind 2:  Σ (s·z)^k/(2k + 1)     atan t/t, atanh t/t
+# With p the term before its last division, each step cuts at most 3 units from p or from the sum, so after k steps the
+# sum is within 4k units; the terms never added come to less than 8 units; and z's own error counts at most once, for
+# each function's slope in z is below 1 there.
+fn _mhr_even(c: *MuharrirReal, t, kind, s): *MuharrirNum {
+    var z: *MuharrirNum = _mhr_ball_of(c, _mhr_mul(c, t, t));
+    if (z == 0) { return 0; }
+    if (z.rm != 0 && z.re + 31 > -2) { return _mhr_need(c); }
+    var l = _mhr_limbs_for(c);
+    var sum = _mhr_fix_new(c, l, 1);
+    var p = _mhr_fix_new(c, l, 1);
+    var q = _mhr_fix_new(c, l, 0);
+    var zn = _mhr_nat_move(c, z.n, z.e + _MHR_W * l);
+    if (sum == 0 || p == 0 || q == 0 || zn == 0) { return 0; }
+    p = p + 8;
+    q = q + 8;
+    var n = l + 1;
+    var k = 1;
+    var sign = 1;
+    while (n > 0) {
+        n = _mhr_fix_mul(q, p, n, zn + 8, load64(zn), l);
+        sign = sign * s;
+        if (kind == 2) {
+            var last = _mhr_fix_div(p, q, n, 2 * k + 1);
+            _mhr_fix_add(sum, l + 2, p, last, sign);
+        } else {
+            n = _mhr_fix_div(q, q, n, 2 * k * (2 * k - 1 + 2 * kind));
+            _mhr_fix_add(sum, l + 2, q, n, sign);
+        }
+        var x = p;
+        p = q;
+        q = x;
+        k = k + 1;
+    }
+    var rm, re = _mhr_mag(4 * k + 9, 0 - _MHR_W * l);
+    rm, re = _mhr_mag_add(rm, re, z.rm, z.re);
+    return _mhr_ball(c, 1, _mhr_nat_trim(sum, l + 2), 0 - _MHR_W * l, rm, re);
+}
+
+# Adds s·a·Σ (g^k/(2k + 1))·q^-(2k+1) to `sum`: a·atan(1/q) for g = −1, a·atanh(1/q) for g = 1. Returns the steps.
+fn _mhr_inverse(c: *MuharrirReal, sum, l, s, a, q, g): i64 {
+    var p = _mhr_fix_new(c, l, a);
+    var t = _mhr_fix_new(c, l, 0);
+    if (p == 0 || t == 0) { return 0; }
+    var n = _mhr_fix_div(p + 8, p + 8, l + 1, q);
+    var k = 0;
+    while (n > 0) {
+        var m = _mhr_fix_div(t + 8, p + 8, n, 2 * k + 1);
+        _mhr_fix_add(sum, l + 2, t + 8, m, s);
+        s = s * g;
+        n = _mhr_fix_div(p + 8, p + 8, n, q * q);
+        k = k + 1;
+    }
+    return k;
+}
+
+# π at c.prec bits: 16·atan(1/5) − 4·atan(1/239) (Machin, 1706). Each step is within 3 units.
+fn _mhr_pi(c: *MuharrirReal): *MuharrirNum {
+    if (c.pi != 0 && c.pi_prec >= c.prec) { return c.pi; }
+    var l = _mhr_limbs_for(c);
+    var sum = _mhr_fix_new(c, l, 0);
+    if (sum == 0) { return 0; }
+    var k = _mhr_inverse(c, sum, l, 1, 16, 5, -1) + _mhr_inverse(c, sum, l, -1, 4, 239, -1);
+    var rm, re = _mhr_mag(3 * k + 8, 0 - _MHR_W * l);
+    c.pi = _mhr_ball(c, 1, _mhr_nat_trim(sum, l + 2), 0 - _MHR_W * l, rm, re);
+    c.pi_prec = c.prec;
+    return c.pi;
+}
+
+# ln 2 at c.prec bits: 18·atanh(1/26) − 2·atanh(1/4801) + 8·atanh(1/8749), which is ln of
+# (27/25)^9·(4800/4802)·(8750/8748)^4 = 2.
+fn _mhr_ln2(c: *MuharrirReal): *MuharrirNum {
+    if (c.ln2 != 0 && c.ln2_prec >= c.prec) { return c.ln2; }
+    var l = _mhr_limbs_for(c);
+    var sum = _mhr_fix_new(c, l, 0);
+    if (sum == 0) { return 0; }
+    var k = _mhr_inverse(c, sum, l, 1, 18, 26, 1) + _mhr_inverse(c, sum, l, -1, 2, 4801, 1)
+    + _mhr_inverse(c, sum, l, 1, 8, 8749, 1);
+    var rm, re = _mhr_mag(3 * k + 12, 0 - _MHR_W * l);
+    c.ln2 = _mhr_ball(c, 1, _mhr_nat_trim(sum, l + 2), 0 - _MHR_W * l, rm, re);
+    c.ln2_prec = c.prec;
+    return c.ln2;
+}
+
+# ── functions ───────────────────────────────────────────────────────────────────────────────────────────────────────
+# Each is for an argument inside the function's domain, which src/expr.cyr checks first.
+
+# 1 for the rational zero.
+#must_use
+fn _mhr_zero(v: *MuharrirNum): i64 { return v.ball == 0 && v.s == 0; }
+
+# 1 for the rational 1.
+#must_use
+fn _mhr_one(v: *MuharrirNum): i64 {
+    return v.ball == 0 && v.s == 1 && v.d == 0 && v.e == 0 && _mhr_nat_is_one(v.n) == 1;
+}
+
+# √x, for x ≥ 0: a rational when x is the square of one.
+fn _mhr_sqrt(c: *MuharrirReal, x: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || c.code != 0) { return 0; }
+    if (x.s == 0) { return _mhr_int(c, 0); }
+    if (x.ball == 0 && (x.e & 1) == 0) {
+        var n = _mhr_nat_sqrt(c, x.n);
+        if (n == 0) { return 0; }
+        if (_mhr_nat_cmp(_mhr_square(c, n), x.n) == 0) {
+            if (x.d == 0) { return _mhr_rat(c, 1, n, 0, x.e / 2); }
+            var d = _mhr_nat_sqrt(c, x.d);
+            if (d == 0) { return 0; }
+            if (_mhr_nat_cmp(_mhr_square(c, d), x.d) == 0) { return _mhr_rat(c, 1, n, d, x.e / 2); }
+        }
+    }
+    var a: *MuharrirNum = _mhr_ball_of(c, x);
+    if (a == 0) { return 0; }
+    var k = 2 * c.prec + 4 - _mhr_nat_bits(a.n);
+    if (k < 0) { k = 0; }
+    if (((a.e - k) & 1) == 1) { k = k + 1; }
+    var r = _mhr_nat_sqrt(c, _mhr_nat_shl(c, a.n, k));
+    if (r == 0) { return 0; }
+    var at = (a.e - k) / 2;
+    # |√x − √a| = |x − a|/(√x + √a) ≤ ra/√a, and √a is within a unit above r
+    var um, ue = _mhr_mag(1, at);
+    var lm, le = _mhr_mag_nat_low(r, at);
+    var rm, re = _mhr_mag_div(a.rm, a.re, lm, le);
+    rm, re = _mhr_mag_add(rm, re, um, ue);
+    return _mhr_ball(c, 1, r, at, rm, re);
+}
+
+# a² or, once memory ran out, zero.
+fn _mhr_square(c: *MuharrirReal, a): i64 {
+    var r = _mhr_nat_mul(c, a, a);
+    if (r == 0) { return a; }
+    return r;
+}
+
+# e^x.
+fn _mhr_exp(c: *MuharrirReal, x: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || c.code != 0) { return 0; }
+    if (_mhr_zero(x) == 1) { return _mhr_int(c, 1); }
+    var top = 0;
+    if (load64(x.n) > 0) { top = _mhr_top(x); }
+    if (top > 41) {
+        if (_mhr_sign(c, x) > 0) { return _mhr_overflow(c, 1); }
+        if (c.code != 0) { return 0; }
+        return _mhr_speck(c);
+    }
+    # x = k·ln 2 + t with |t| ≤ 0.35 or so, and e^t = cosh t + t·(sinh t/t).
+    var prec = c.prec;
+    if (top > 0) { c.prec = prec + top + 8; }
+    var k: *MuharrirNum = _mhr_nearby(c, _mhr_div(c, x, _mhr_ln2(c)));
+    var t = _mhr_sub(c, x, _mhr_mul(c, k, _mhr_ln2(c)));
+    c.prec = prec;
+    var r = _mhr_add(c, _mhr_even(c, t, 0, 1), _mhr_mul(c, t, _mhr_even(c, t, 1, 1)));
+    if (r == 0) { return 0; }
+    return _mhr_scale(c, r, _mhr_word(k));
+}
+
+# An integer within 1 of the centre of v, a rational: which one does not matter.
+fn _mhr_nearby(c: *MuharrirReal, v: *MuharrirNum): *MuharrirNum {
+    if (v == 0 || c.code != 0) { return 0; }
+    var b: *MuharrirNum = _mhr_ball_of(c, v);
+    if (b == 0) { return 0; }
+    var twice = _mhr_nat_move(c, b.n, b.e + 1);
+    var one = _mhr_nat_of(c, 1);
+    return _mhr_rat(c, b.s, _mhr_nat_shr(c, _mhr_nat_add(c, twice, one), 1), 0, 0);
+}
+
+# The integer v, |v| < 2^56, as a word.
+#must_use
+fn _mhr_word(v: *MuharrirNum): i64 { return v.s * (_mhr_nat_lead(v.n, 56) << v.e); }
+
+# ln x, for x > 0.
+fn _mhr_ln(c: *MuharrirReal, x: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || c.code != 0) { return 0; }
+    # x = m·2^k with m from 0.7 to 1.42 or so, and ln m = 2·atanh((m − 1)/(m + 1)).
+    var b: *MuharrirNum = _mhr_ball_of(c, x);
+    if (b == 0) { return 0; }
+    var k = _mhr_top(b);
+    var lead, at = _mhr_mag_nat_low(b.n, 0);
+    if (lead < 759250125) { k = k - 1; }          # 2^30/√2
+    var m = _mhr_scale(c, x, 0 - k);
+    var one = _mhr_int(c, 1);
+    var y = _mhr_div(c, _mhr_sub(c, m, one), _mhr_add(c, m, one));
+    if (y == 0) { return 0; }
+    var r = _mhr_scale(c, _mhr_atanh_small(c, y), 1);
+    if (k == 0) { return r; }
+    return _mhr_add(c, _mhr_mul(c, _mhr_int(c, k), _mhr_ln2(c)), r);
+}
+
+# atanh y for |y| ≤ 1/2.
+fn _mhr_atanh_small(c: *MuharrirReal, y): *MuharrirNum { return _mhr_mul(c, y, _mhr_even(c, y, 2, 1)); }
+
+# log2 x, for x > 0: exact for a power of 2.
+fn _mhr_log2(c: *MuharrirReal, x: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || c.code != 0) { return 0; }
+    if (x.ball == 0 && x.d == 0 && _mhr_nat_is_one(x.n) == 1) { return _mhr_int(c, x.e); }
+    return _mhr_div(c, _mhr_ln(c, x), _mhr_ln2(c));
+}
+
+# log10 x, for x > 0: exact for a power of 10.
+fn _mhr_log10(c: *MuharrirReal, x: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || c.code != 0) { return 0; }
+    if (x.ball == 0) {
+        var k = _mhr_power_of_five(c, x);
+        if (k == x.e) { return _mhr_int(c, k); }
+    }
+    return _mhr_div(c, _mhr_ln(c, x), _mhr_ln(c, _mhr_int(c, 10)));
+}
+
+# x.e when x's odd part is 5^(x.e), or another number.
+fn _mhr_power_of_five(c: *MuharrirReal, x: *MuharrirNum): i64 {
+    var a = x.n;
+    var k = x.e;
+    if (k < 0) {
+        if (x.d == 0 || _mhr_nat_is_one(x.n) == 0) { return k + 1; }
+        a = x.d;
+        k = 0 - k;
+    } elif (x.d != 0) {
+        return k + 1;
+    }
+    var bits = _mhr_nat_bits(a);
+    if (k > _MHR_CAP || 2 * k > bits || 3 * k < bits - 1) { return x.e + 1; }              # 2 < log2 5 < 3
+    var p = _mhr_nat_pow(c, _mhr_nat_of(c, 5), k);
+    if (p == 0) { return x.e + 1; }
+    if (_mhr_nat_cmp(p, a) != 0) { return x.e + 1; }
+    return x.e;
+}
+
+# x = q·(π/2) + t with |t| ≤ 0.79 or so: t, and q modulo 4.
+fn _mhr_quarter(c: *MuharrirReal, x: *MuharrirNum): (i64, i64) {
+    if (x == 0 || c.code != 0) { return (0, 0); }
+    var top = 0;
+    if (load64(x.n) > 0) { top = _mhr_top(x); }
+    if (top < 0) { return (x, 0); }
+    if (top > _MHR_TOP) {
+        _mhr_need(c);
+        return (0, 0);
+    }
+    var prec = c.prec;
+    c.prec = prec + top + 8;
+    var half = _mhr_scale(c, _mhr_pi(c), -1);
+    var k: *MuharrirNum = _mhr_nearby(c, _mhr_div(c, x, half));
+    var t = _mhr_sub(c, x, _mhr_mul(c, k, half));
+    c.prec = prec;
+    if (t == 0) { return (0, 0); }
+    var q = 0;                                    # k's last two bits
+    if (k.s != 0 && k.e < 2) { q = (load64(k.n + 8) << k.e) & 3; }
+    if (k.s < 0) { q = (4 - q) & 3; }
+    return (t, q);
+}
+
+# sin x for turn = 0, cos x for turn = 1.
+fn _mhr_sin(c: *MuharrirReal, x, turn): *MuharrirNum {
+    var t, q = _mhr_quarter(c, x);
+    if (t == 0) { return 0; }
+    q = (q + turn) & 3;
+    var r = 0;
+    if ((q & 1) == 0) {
+        r = _mhr_mul(c, t, _mhr_even(c, t, 1, -1));
+    } else {
+        r = _mhr_even(c, t, 0, -1);
+    }
+    if (q >= 2) { return _mhr_neg(c, r); }
+    return r;
+}
+
+# atan x.
+fn _mhr_atan(c: *MuharrirReal, x: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || c.code != 0) { return 0; }
+    if (x.s == 0) {                               # zero, or a ball about it: |atan x| ≤ |x|
+        return x;
+    }
+    var one = _mhr_int(c, 1);
+    var t: *MuharrirNum = _mhr_abs(c, x);
+    var over = _mhr_top(x) >= 1;
+    if (over) { t = _mhr_div(c, one, t); }
+    # atan t = 2·atan(t/(1 + √(1 + t²))), three times, brings t under 0.1.
+    var halved = 0;
+    if (t != 0) {
+        if (load64(t.n) > 0) {
+            if (_mhr_top(t) > -3) { halved = 3; }
+        }
+    }
+    var k = 0;
+    while (k < halved) {
+        t = _mhr_div(c, t, _mhr_add(c, one, _mhr_sqrt(c, _mhr_add(c, one, _mhr_mul(c, t, t)))));
+        k = k + 1;
+    }
+    var r = _mhr_scale(c, _mhr_mul(c, t, _mhr_even(c, t, 2, -1)), halved);
+    if (over) { r = _mhr_sub(c, _mhr_scale(c, _mhr_pi(c), -1), r); }
+    if (x.s < 0) { return _mhr_neg(c, r); }
+    return r;
+}
+
+# √(1 − x²), for |x| ≤ 1.
+fn _mhr_cofactor(c: *MuharrirReal, x): *MuharrirNum {
+    var one = _mhr_int(c, 1);
+    return _mhr_sqrt(c, _mhr_mul(c, _mhr_sub(c, one, x), _mhr_add(c, one, x)));
+}
+
+# asin x, for |x| < 1.
+fn _mhr_asin(c: *MuharrirReal, x): *MuharrirNum { return _mhr_atan(c, _mhr_div(c, x, _mhr_cofactor(c, x))); }
+
+# acos x, for |x| < 1: 2·atan √((1 − x)/(1 + x)).
+fn _mhr_acos(c: *MuharrirReal, x): *MuharrirNum {
+    var one = _mhr_int(c, 1);
+    var q = _mhr_div(c, _mhr_sub(c, one, x), _mhr_add(c, one, x));
+    return _mhr_scale(c, _mhr_atan(c, _mhr_sqrt(c, q)), 1);
+}
+
+# sinh x for even = 0, cosh x for even = 1.
+fn _mhr_sinh(c: *MuharrirReal, x: *MuharrirNum, even): *MuharrirNum {
+    if (x == 0 || c.code != 0) { return 0; }
+    var small = load64(x.n) == 0;
+    if (small == 0) { small = _mhr_top(x) <= 0; }
+    if (small) {
+        if (even == 1) { return _mhr_even(c, x, 0, 1); }
+        return _mhr_mul(c, x, _mhr_even(c, x, 1, 1));
+    }
+    var a = _mhr_exp(c, _mhr_abs(c, x));
+    var b = _mhr_div(c, _mhr_int(c, 1), a);
+    if (even == 1) { return _mhr_scale(c, _mhr_add(c, a, b), -1); }
+    var r = _mhr_scale(c, _mhr_sub(c, a, b), -1);
+    if (x.s < 0) { return _mhr_neg(c, r); }
+    return r;
+}
+
+# tanh x.
+fn _mhr_tanh(c: *MuharrirReal, x: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || c.code != 0) { return 0; }
+    if (load64(x.n) > 0) {
+        if (_mhr_top(x) > 40) {                   # 1 − |tanh x| < 2·e^(−2|x|)
+            if (_mhr_sign(c, x) == 0) { return 0; }
+            c.low = -_MHR_FAR;                    # what it lacks of 1 is a number too, and too small to follow
+            return _mhr_num(c, 1, x.s, _mhr_nat_of(c, 1), 0, 0, 1, -_MHR_FAR);
+        }
+    }
+    return _mhr_div(c, _mhr_sinh(c, x, 0), _mhr_sinh(c, x, 1));
+}
+
+# atanh x, for |x| < 1.
+fn _mhr_atanh(c: *MuharrirReal, x: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || c.code != 0) { return 0; }
+    var small = load64(x.n) == 0;
+    if (small == 0) { small = _mhr_top(x) <= -1; }
+    if (small) { return _mhr_atanh_small(c, x); }
+    var one = _mhr_int(c, 1);
+    return _mhr_scale(c, _mhr_ln(c, _mhr_div(c, _mhr_add(c, one, x), _mhr_sub(c, one, x))), -1);
+}
+
+# asinh x: ln(|x| + √(1 + x²)) with x's sign, and below 1/2 atanh(x/√(1 + x²)), which loses nothing for a small x.
+fn _mhr_asinh(c: *MuharrirReal, x: *MuharrirNum): *MuharrirNum {
+    if (x == 0 || c.code != 0) { return 0; }
+    var root = _mhr_sqrt(c, _mhr_add(c, _mhr_int(c, 1), _mhr_mul(c, x, x)));
+    var small = load64(x.n) == 0;
+    if (small == 0) { small = _mhr_top(x) <= -1; }
+    if (small) { return _mhr_atanh_small(c, _mhr_div(c, x, root)); }
+    var r = _mhr_ln(c, _mhr_add(c, _mhr_abs(c, x), root));
+    if (x.s < 0) { return _mhr_neg(c, r); }
+    return r;
+}
+
+# acosh x, for x > 1: 2·asinh √((x − 1)/2), which loses nothing for an x near 1.
+fn _mhr_acosh(c: *MuharrirReal, x): *MuharrirNum {
+    var half = _mhr_scale(c, _mhr_sub(c, x, _mhr_int(c, 1)), -1);
+    return _mhr_scale(c, _mhr_asinh(c, _mhr_sqrt(c, half)), 1);
+}
+
+# x^k for a rational x ≠ 0 and an integer k ≥ 0, exactly while the result stays short, and otherwise 0 with no code.
+fn _mhr_power(c: *MuharrirReal, x: *MuharrirNum, k): *MuharrirNum {
+    var bits = _mhr_nat_bits(x.n) - 1;
+    if (x.d != 0) { bits = bits + _mhr_nat_bits(x.d) - 1; }
+    if (bits > 0 && k > _MHR_CAP / bits) { return 0; }
+    var far = x.e;
+    if (far < 0) { far = 0 - far; }
+    var s = 1;
+    if (x.s < 0 && (k & 1) == 1) { s = -1; }
+    if (_mhr_bitlen(far) + _mhr_bitlen(k) > 61) {
+        if (x.e > 0) { return _mhr_overflow(c, s); }
+        return _mhr_speck(c);
+    }
+    var one = _mhr_nat_of(c, 1);
+    var n = one;
+    var d = 0;
+    if (bits > 0) {
+        n = _mhr_nat_pow(c, x.n, k);
+        if (x.d != 0) { d = _mhr_nat_pow(c, x.d, k); }
+        if (n == 0 || (d == 0 && x.d != 0)) { return 0; }
+    }
+    return _mhr_rat(c, s, n, d, x.e * k);
+}
+
+# ── reading a number ────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The decimal number in the `n` bytes at p, digits with at most one point and perhaps an exponent, already checked by
+# src/expr.cyr. Exact unless its power of ten is past what a rational holds.
+fn _mhr_decimal(c: *MuharrirReal, p, n): *MuharrirNum {
+    var a = _mhr_nat(c, 0);
+    var part = 0;                                 # the next digits, up to seven, still to go into `a`
+    var scale = 1;
+    var after = 0;                                # digits after the point
+    var point = 0;
+    var i = 0;
+    while (i < n && load8(p + i) != 101 && load8(p + i) != 69) {
+        var ch = load8(p + i);
+        if (ch == 46) {
+            point = 1;
+        } else {
+            part = 10 * part + ch - 48;
+            scale = 10 * scale;
+            after = after + point;
+            if (scale == 10000000) {
+                a = _mhr_nat_muladd(c, a, scale, part);
+                part = 0;
+                scale = 1;
+            }
+        }
+        i = i + 1;
+    }
+    a = _mhr_nat_muladd(c, a, scale, part);
+    if (a == 0) { return 0; }
+    var ten = 0;
+    if (i < n) {
+        i = i + 1;
+        var minus = load8(p + i) == 45;
+        if (minus || load8(p + i) == 43) { i = i + 1; }
+        while (i < n) {
+            if (ten < _MHR_FAR) { ten = 10 * ten + load8(p + i) - 48; }
+            i = i + 1;
+        }
+        if (minus) { ten = 0 - ten; }
+    }
+    ten = ten - after;
+    if (load64(a) == 0) { return _mhr_rat(c, 0, a, 0, 0); }
+    if (ten > _MHR_FAR / 4) { return _mhr_overflow(c, 1); }
+    if (ten < -_MHR_FAR / 4) { return _mhr_speck(c); }
+    var far = ten;
+    if (far < 0) { far = 0 - far; }
+    var five = _mhr_int(c, 5);
+    var scaled = _mhr_rat(c, 1, a, 0, ten);
+    var pow = 0;
+    if (five != 0) { pow = _mhr_power(c, five, far); }
+    if (pow == 0) { pow = _mhr_exp(c, _mhr_mul(c, _mhr_int(c, far), _mhr_ln(c, five))); }
+    if (ten < 0) { return _mhr_div(c, scaled, pow); }
+    return _mhr_mul(c, scaled, pow);
+}

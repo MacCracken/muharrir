@@ -1,0 +1,64 @@
+# lines.cyr — the body of the two eval_lines.cyr: evaluates every line of the standard input and writes for each the
+# result's 16 hex digits, or "!<code> <the error's text>".
+
+# The exact evaluator's code for what it cannot decide, which the library does not have.
+const UNDECIDED = 19;
+
+# All of the standard input, as a buffer of bytes.
+fn read_all(b: *MuharrirBuf): i64 {
+    var chunk[65536];
+    loop {
+        var n = file_read(0, &chunk, 65536);
+        if (n <= 0) { return 0; }
+        if (_muharrir_buf_append(b, &chunk, n, 1) != 0) { return 1; }
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    var input: MuharrirBuf;
+    var out: MuharrirBuf;
+    muharrir_buf_init(&input);
+    muharrir_buf_init(&out);
+    if (read_all(&input) != 0) { return 1; }
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    var at = 0;
+    while (at < input.len) {
+        var line: MuharrirText;
+        line.data = input.ptr + at;
+        line.len = 0;
+        while (at + line.len < input.len && load8(line.data + line.len) != 10) { line.len = line.len + 1; }
+        at = at + line.len + 1;
+        var v = 0;
+        var e = muharrir_eval_f64(_muharrir_text_str(&line), &v, &err);
+        out.len = 0;
+        if (e == MUHARRIR_ERR_NONE) {
+            var k = 60;
+            while (k >= 0) {
+                var d = "0123456789abcdef" + ((v >> k) & 15);
+                e = e | _muharrir_buf_append(&out, d, 1, 1);
+                k = k - 4;
+            }
+        } else {
+            var says = e;
+            e = _muharrir_buf_cstr(&out, "!") | _muharrir_buf_int(&out, says) | _muharrir_buf_cstr(&out, " ");
+            if (says == UNDECIDED) {
+                e = e | _muharrir_buf_cstr(&out, "result cannot be decided exactly");
+            } else {
+                e = e | muharrir_error_display(&err, &out);
+            }
+        }
+        e = e | _muharrir_buf_cstr(&out, "\n");
+        if (e != 0) { return 1; }
+        file_write(1, out.ptr, out.len);
+    }
+    muharrir_error_drop(&err);
+    muharrir_buf_drop(&input);
+    muharrir_buf_drop(&out);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

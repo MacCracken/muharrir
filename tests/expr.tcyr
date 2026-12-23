@@ -1,0 +1,343 @@
+# expr.tcyr — the bundle muharrir-expr: 0.24.0's 12 tests of its `expr` with exact values in place of its tolerances,
+# and the tables in tests/golden, which scripts/oracle/golden.py writes with MPFR. abaco does not get every row of those
+# right yet: the rows that it misses are in tests/golden/expr-open.txt, and all the others are held to the bit.
+
+include "lib/thread.cyr"
+include "lib/abaco.cyr"
+include "tests/core.cyr"
+include "src/expr.cyr"
+
+# Checks a value's bits.
+fn gives(text: Str, want: f64, what): i64 {
+    var v = 0;
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    assert_eq(muharrir_eval_f64(text, &v, &err), MUHARRIR_ERR_NONE, what);
+    if (err.code != MUHARRIR_ERR_NONE) { fails(&err, MUHARRIR_ERR_NONE, "a value", what); }
+    return assert_eq(v, bits(want), what);
+}
+
+# Checks an error's code and text, and that the out word is left alone.
+fn refuses(text: Str, code, want: cstring, what): i64 {
+    var v = 77;
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    assert_eq(muharrir_eval_f64(text, &v, &err), code, what);
+    assert_eq(v, 77, what);
+    fails(&err, code, want, what);
+    assert_eq(muharrir_eval_f64(text, &v, 0), code, "with no record for the error");
+    var other: f64 = muharrir_eval_or(text, 7.0);
+    return assert_eq(bits(other), bits(7.0), "eval_or gives the other value");
+}
+
+fn test_values(): i64 {
+    test_group("eval_arithmetic, eval_constants, eval_functions, eval_plain_number");
+    gives("1 + 2 * 3", 7.0, "1 + 2 * 3");
+    gives("pi", 3.14159265358979323846, "pi");
+    gives("e", 2.71828182845904523536, "e");
+    gives("tau", 6.28318530717958647693, "tau");
+    gives("sqrt(9)", 3.0, "sqrt(9)");
+    gives("sin(0)", 0.0, "sin(0)");
+    gives("abs(-42)", 42.0, "abs(-42)");
+    gives("42.5", 42.5, "42.5");
+    gives("  42.5\t", 42.5, "blanks around it");
+
+    test_group("eval_empty, eval_invalid");
+    refuses("", MUHARRIR_ERR_EXPR_EMPTY, "empty expression", "nothing");
+    refuses("   ", MUHARRIR_ERR_EXPR_EMPTY, "empty expression", "blanks");
+    refuses("+++", MUHARRIR_ERR_EVAL_INVALID, "eval error: Invalid expression", "+++");
+    refuses("foobar(1)", MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, "eval error: Unknown function: foobar", "foobar(1)");
+    refuses("foobar", MUHARRIR_ERR_EVAL_UNKNOWN_VARIABLE, "eval error: Unknown variable: foobar", "foobar");
+
+    refuses("max(1,foo(2)*3)", MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, "eval error: Unknown function: foo", "in a call");
+    refuses("foo(sin(1),(2))", MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, "eval error: Unknown function: foo", "around calls");
+    refuses("2*(1+x)*y", MUHARRIR_ERR_EVAL_UNKNOWN_VARIABLE, "eval error: Unknown variable: x", "the first of two");
+    refuses("1+sin(1,2)", MUHARRIR_ERR_EVAL_PARSE,
+      "eval error: Parse error: Function sin got the wrong number of arguments", "sin(1,2)");
+    refuses("mean()", MUHARRIR_ERR_EVAL_PARSE,
+      "eval error: Parse error: Function mean got the wrong number of arguments", "mean()");
+    refuses("2*(3", MUHARRIR_ERR_EVAL_PARSE, "eval error: Parse error", "not closed");
+    refuses("2 $ 3", MUHARRIR_ERR_EVAL_PARSE, "eval error: Parse error", "no token");
+    refuses("(-1)!", MUHARRIR_ERR_EVAL_MATH, "eval error: Math error", "(-1)!");
+    var cut: MuharrirText;
+    cut.data = "1+1\0+1";
+    cut.len = 6;
+    refuses(_muharrir_text_str(&cut), MUHARRIR_ERR_EVAL_PARSE, "eval error: Parse error", "a NUL ends no text");
+    gives("-0", 0.0, "a zero has no sign");
+    gives("0*(-3)", 0.0, "nor has a product");
+
+    test_group("eval_or_fallback, eval_or_parse_works");
+    var x: f64 = muharrir_eval_or("1+1", 0.0);
+    assert_eq(bits(x), bits(2.0), "1+1");
+    x = muharrir_eval_or("bad", 99.0);
+    assert_eq(bits(x), bits(99.0), "bad");
+    var v = 0;
+    fine(muharrir_eval_or_parse("2*pi", &v, 0), "2*pi");
+    assert_eq(v, bits(6.28318530717958647693), "2*pi is tau");
+    fine(muharrir_eval_or_parse("42.5", &v, 0), "42.5");
+    assert_eq(v, bits(42.5), "42.5");
+    fine(muharrir_eval_or_parse("+1e3", &v, 0), "+1e3, which only Rust's own parser takes");
+    assert_eq(v, bits(1000.0), "1000");
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    assert_neq(muharrir_eval_or_parse("not_a_number!@#", &v, &err), MUHARRIR_ERR_NONE, "not a number");
+    return muharrir_error_drop(&err);
+}
+
+fn test_limits(): i64 {
+    var v = 0;
+    test_group("non_finite_results_are_errors");
+    refuses("1e308 * 10", MUHARRIR_ERR_EXPR_NOT_FINITE, "result is not a finite number: inf", "1e308 * 10");
+    refuses("-1e308 * 10", MUHARRIR_ERR_EXPR_NOT_FINITE, "result is not a finite number: -inf", "-1e308 * 10");
+    refuses("0^(-1)", MUHARRIR_ERR_EXPR_NOT_FINITE, "result is not a finite number: inf", "0^(-1)");
+    refuses("(-8)^0.5", MUHARRIR_ERR_EXPR_NOT_FINITE, "result is not a finite number: NaN", "(-8)^0.5");
+    refuses("1e999", MUHARRIR_ERR_EXPR_NOT_FINITE, "result is not a finite number: inf", "1e999");
+    assert_neq(muharrir_eval_or_parse("NaN", &v, 0), MUHARRIR_ERR_NONE, "NaN");
+    assert_neq(muharrir_eval_or_parse("inf", &v, 0), MUHARRIR_ERR_NONE, "inf");
+    assert_neq(muharrir_eval_or_parse("-infinity", &v, 0), MUHARRIR_ERR_NONE, "-infinity");
+    assert_neq(muharrir_eval_or_parse("1e999", &v, 0), MUHARRIR_ERR_NONE, "1e999");
+
+    test_group("length_is_bounded");
+    var text: MuharrirBuf;
+    muharrir_buf_init(&text);
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    var shape = 0;
+    while (shape < 4) {
+        var unit = "-";
+        if (shape == 1) { unit = "1^"; }
+        if (shape == 2) { unit = "("; }
+        if (shape == 3) { unit = "abs("; }
+        text.len = 0;
+        while (text.len + strlen(unit) < MUHARRIR_MAX_EXPR_LEN) { fine(_muharrir_buf_cstr(&text, unit), "a unit"); }
+        fine(_muharrir_buf_cstr(&text, "1"), "and a 1");
+        var code = muharrir_eval_f64(muharrir_buf_str(&text), &v, 0);
+        # 0.24.0 takes the first two. abaco 2.8 goes 256 levels deep, and refuses a text that would go deeper.
+        assert_eq(code, MUHARRIR_ERR_EVAL_PARSE, "the deepest text is safe");
+        while (text.len <= MUHARRIR_MAX_EXPR_LEN) { fine(_muharrir_buf_cstr(&text, "1"), "too long"); }
+        muharrir_eval_f64(muharrir_buf_str(&text), &v, &err);
+        fails(&err, MUHARRIR_ERR_EXPR_TOO_LONG, "expression too long (1025 bytes, max 1024)", "a byte too many");
+        shape = shape + 1;
+    }
+    muharrir_buf_drop(&text);
+
+    var deep: MuharrirBuf;
+    muharrir_buf_init(&deep);
+    while (deep.len < 256) { fine(_muharrir_buf_cstr(&deep, "-"), "a sign"); }
+    fine(_muharrir_buf_cstr(&deep, "1"), "and a 1");
+    gives(muharrir_buf_str(&deep), 1.0, "256 levels");
+    muharrir_buf_drop(&deep);
+
+    test_group("unbounded_functions_are_rejected");
+    refuses("binomial(1e18, 5e17)", MUHARRIR_ERR_EXPR_UNSUPPORTED, "function not supported in editor fields: binomial",
+      "binomial");
+    refuses("1 + choose(1e18, 5e17)", MUHARRIR_ERR_EXPR_UNSUPPORTED, "function not supported in editor fields: choose",
+      "choose");
+    refuses("totient(9223372036854775783)", MUHARRIR_ERR_EXPR_UNSUPPORTED,
+      "function not supported in editor fields: totient", "totient");
+    refuses("nextprime(1e20)", MUHARRIR_ERR_EXPR_UNSUPPORTED, "function not supported in editor fields: nextprime",
+      "nextprime");
+
+    test_group("eval_error_exposes_its_source");
+    return refuses("1/0", MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO, "eval error: Division by zero", "1/0");
+}
+
+# Reads a table of tests/golden into `b`.
+fn table(name: cstring, b: *MuharrirBuf): i64 {
+    muharrir_buf_init(b);
+    assert_eq(_muharrir_read_file(name, b), 0, name);
+    return assert_gt(b.len, 0, name);
+}
+
+# Where the field that starts at `i` ends: at a tab or a line's end.
+fn field_end(b: *MuharrirBuf, i): i64 {
+    while (i < b.len && load8(b.ptr + i) != 9 && load8(b.ptr + i) != 10) { i = i + 1; }
+    return i;
+}
+
+# Appends the line that a text gives: 16 hex digits, or "!<code> <text>".
+fn line(text: Str, out: *MuharrirBuf): i64 {
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    var v = 0;
+    var e = muharrir_eval_f64(text, &v, &err);
+    if (e != MUHARRIR_ERR_NONE) {
+        fine(_muharrir_buf_cstr(out, "!") | _muharrir_buf_int(out, e) | _muharrir_buf_cstr(out, " ")
+          | muharrir_error_display(&err, out), "a line");
+        return muharrir_error_drop(&err);
+    }
+    var k = 60;
+    while (k >= 0) {
+        fine(_muharrir_buf_append(out, "0123456789abcdef" + ((v >> k) & 15), 1, 1), "a digit");
+        k = k - 4;
+    }
+    return 0;
+}
+
+# tests/golden/expr-open.txt, and how many of its lines were met in the tables.
+var open: i64[3];
+var met = 0;
+
+# 1 when the `n` bytes at p are the text of a line of `open`.
+fn is_open(p, n): i64 {
+    var b: *MuharrirBuf = &open;
+    var i = 0;
+    while (i < b.len) {
+        var end = field_end(b, i);
+        if (end - i == n && memeq(b.ptr + i, p, n) == 1) { return 1; }
+        while (load8(b.ptr + end) != 10) { end = end + 1; }
+        i = end + 1;
+    }
+    return 0;
+}
+
+# Checks every line of a table but the open ones: its first field is the text, and its last the answer. An error counts
+# as one whatever its code: abaco 2.8 gives sqrt(-1) as a NaN and 1.1 as a "Math error". Returns how many lines
+# there are.
+fn holds_to(name: cstring): i64 {
+    var b: MuharrirBuf;
+    var got: MuharrirBuf;
+    table(name, &b);
+    muharrir_buf_init(&got);
+    var n = 0;
+    var i = 0;
+    while (i < b.len) {
+        var text: MuharrirText;
+        text.data = b.ptr + i;
+        i = field_end(&b, i);
+        text.len = b.ptr + i - text.data;
+        var from = i;
+        while (i < b.len && load8(b.ptr + i) == 9) {
+            from = i + 1;
+            i = field_end(&b, from);
+        }
+        var want: MuharrirText;
+        want.data = b.ptr + from;
+        want.len = i - from;
+        got.len = 0;
+        line(_muharrir_text_str(&text), &got);
+        var right = _muharrir_str_cmp(muharrir_buf_str(&got), _muharrir_text_str(&want)) == 0
+        || (load8(want.data) == 33 && load8(got.ptr) == 33);
+        if (is_open(text.data, text.len) == 1) {
+            met = met + 1;
+        } elif (right == 0) {
+            assert(0, "a line of the table");
+            file_write(1, text.data, text.len);
+            file_write(1, "\n    got  ", 10);
+            file_write(1, got.ptr, got.len);
+            file_write(1, "\n    want ", 10);
+            file_write(1, want.data, want.len);
+            file_write(1, "\n", 1);
+        }
+        n = n + 1;
+        i = i + 1;
+    }
+    muharrir_buf_drop(&got);
+    muharrir_buf_drop(&b);
+    return n;
+}
+
+fn test_tables(): i64 {
+    table("tests/golden/expr-open.txt", &open);
+    test_group("tests/golden/expr.txt: the accurate answers, to the bit, but for the open rows");
+    assert_eq(holds_to("tests/golden/expr.txt"), 2198, "every line was read");
+    test_group("tests/golden/conflicts.txt: where 0.24.0 is not accurate");
+    assert_eq(holds_to("tests/golden/conflicts.txt"), 56, "every line was read");
+    var b: *MuharrirBuf = &open;
+    var lines = 0;
+    var i = 0;
+    while (i < b.len) {
+        lines = lines + (load8(b.ptr + i) == 10);
+        i = i + 1;
+    }
+    assert_eq(met, lines, "every open row is a row of the tables");
+    return muharrir_buf_drop(b);
+}
+
+fn as_str(s: Str): Str { return s; }
+
+fn test_memory(): i64 {
+    test_group("an evaluator is kept and used again");
+    var v = 0;
+    var good: Str = as_str("sin(1)^(1/3)+23!");           # a literal takes 16 bytes each time it is made a Str
+    var broken: Str = as_str("sin((");
+    muharrir_eval_f64(good, &v, 0);
+    var live = fl_live_count();
+    var heap = alloc_used();
+    var i = 0;
+    while (i < 1000) {
+        muharrir_eval_f64(good, &v, 0);
+        muharrir_eval_f64(broken, &v, 0);
+        i = i + 1;
+    }
+    assert_eq(alloc_used(), heap, "2,000 texts take nothing more");
+    assert_eq(fl_live_count(), live, "and leave no block behind");
+
+    test_group("inside an allocation scope");
+    var scope = arena_allocator_growable(4096);
+    fine(alloc_push(scope), "a scope");
+    gives("1+1", 2.0, "1+1 in a scope");
+    alloc_pop();
+    reset_via(scope);
+    fine(alloc_push(scope), "the same memory again");
+    memset(alloc(65536), 255, 65536);
+    alloc_pop();
+    gives("1+1", 2.0, "1+1 after it");
+
+    test_group("without memory for the error's text");
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    fl_fail_after(0);
+    var e = muharrir_eval_f64("foo(1)", &v, &err);
+    fl_fail_after(-1);
+    assert_eq(e, MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, "the code stands");
+    return fails(&err, MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, "eval error: Unknown function: ", "the name does not");
+}
+
+var wrong: i64[5];                                # for each thread, how many answers were not its own
+
+fn evaluates(k): i64 {
+    var text: MuharrirBuf;
+    muharrir_buf_init(&text);
+    var i = 0;
+    while (i < 2000) {
+        text.len = 0;
+        var e = _muharrir_buf_int(&text, k) | _muharrir_buf_cstr(&text, "*(1000+") | _muharrir_buf_int(&text, i)
+        | _muharrir_buf_cstr(&text, ")");
+        var v: f64 = 0.0;
+        e = e | muharrir_eval_f64(muharrir_buf_str(&text), &v, 0);
+        if (e != MUHARRIR_ERR_NONE || v != f64_from(k * (1000 + i))) { wrong[k] = wrong[k] + 1; }
+        i = i + 1;
+    }
+    return muharrir_buf_drop(&text);
+}
+
+fn test_threads(): i64 {
+    test_group("four threads at once");
+    var t: i64[5];
+    var k = 1;
+    while (k <= 4) {
+        t[k] = thread_create(&evaluates, k);
+        assert(t[k] != 0, "a thread");
+        k = k + 1;
+    }
+    k = 1;
+    while (k <= 4) {
+        thread_join(t[k]);
+        assert_eq(wrong[k], 0, "each has its own answers");
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn main(): i64 {
+    begin();
+    test_values();
+    test_limits();
+    test_tables();
+    test_memory();
+    test_threads();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

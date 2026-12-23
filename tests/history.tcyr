@@ -1,0 +1,167 @@
+# history.tcyr — the bundle muharrir-history: 0.24.0's 17 tests of its `history`, on libro's audit chain.
+
+include "lib/hashmap.cyr"
+include "lib/ct.cyr"
+include "lib/keccak.cyr"
+include "lib/thread.cyr"
+include "lib/thread_local.cyr"
+include "lib/slice.cyr"
+include "lib/random.cyr"
+include "lib/patra.cyr"
+include "lib/sigil-mldsa.cyr"
+include "lib/sigil_sha_ni.cyr"
+include "lib/sigil_sha256.cyr"
+include "lib/sigil_hex.cyr"
+include "lib/libro.cyr"
+include "tests/core.cyr"
+include "src/history.cyr"
+
+fn record(h: *MuharrirHistory, kind: Str): i64 {
+    return fine(muharrir_history_record(h, "test", kind, "{\"test\":true}", 0), "record");
+}
+
+# Checks an entry's action, "" for none.
+fn action(e, want: cstring, what): i64 {
+    if (e == 0) { return assert_eq(strlen(want), 0, what); }
+    return says(entry_action(e), want, what);
+}
+
+# Checks the kinds of what is applied, with a blank between them, and the numbers around them.
+fn state(h: *MuharrirHistory, applied: cstring, len, redo, what): i64 {
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    var i = 0;
+    while (i < muharrir_history_cursor(h)) {
+        if (i > 0) { fine(_muharrir_buf_cstr(&out, " "), what); }
+        fine(muharrir_buf_put(&out, entry_action(muharrir_history_applied(h, i))), what);
+        i = i + 1;
+    }
+    says(muharrir_buf_str(&out), applied, what);
+    muharrir_buf_drop(&out);
+    assert_eq(muharrir_history_len(h), len, what);
+    assert_eq(muharrir_history_is_empty(h), len == 0, what);
+    assert_eq(muharrir_history_can_undo(h), i > 0, what);
+    assert_eq(muharrir_history_can_redo(h), redo, what);
+    return assert_eq(muharrir_history_verify(h), 1, what);
+}
+
+fn test_steps(): i64 {
+    var h: MuharrirHistory;
+    test_group("new_history_is_empty, default_trait, applied_entries_empty_history, undo_at_start_returns_none");
+    muharrir_history_init(&h);
+    state(&h, "", 0, 0, "empty at first");
+    action(muharrir_history_undo(&h), "", "nothing to undo");
+    action(muharrir_history_redo(&h), "", "nothing to redo");
+
+    test_group("record_increments_cursor, redo_at_end_returns_none, verify_intact_chain");
+    record(&h, "a");
+    state(&h, "a", 1, 0, "one action");
+    action(muharrir_history_redo(&h), "", "nothing to redo");
+    record(&h, "b");
+    record(&h, "c");
+    state(&h, "a b c", 3, 0, "three");
+
+    test_group("undo_moves_cursor_back, redo_moves_cursor_forward, undo_redo_roundtrip, applied_entries_tracks_cursor");
+    action(muharrir_history_undo(&h), "c", "the last is undone");
+    state(&h, "a b", 3, 1, "two are applied");
+    action(muharrir_history_undo(&h), "b", "and the one before");
+    state(&h, "a", 3, 1, "one is");
+    action(muharrir_history_redo(&h), "b", "redone");
+    action(muharrir_history_redo(&h), "c", "redone");
+    state(&h, "a b c", 3, 0, "all three again");
+
+    test_group("record_after_undo_invalidates_redo, undo_after_branching_skips_abandoned_actions");
+    muharrir_history_undo(&h);
+    muharrir_history_undo(&h);
+    record(&h, "d");
+    state(&h, "a d", 4, 0, "b and c stay in the trail alone");
+    action(muharrir_history_at(&h, 1), "b", "where they were");
+    action(muharrir_history_undo(&h), "d", "undo");
+    action(muharrir_history_undo(&h), "a", "undo passes them over");
+    action(muharrir_history_undo(&h), "", "nothing is left");
+    action(muharrir_history_redo(&h), "a", "redo");
+    action(muharrir_history_redo(&h), "d", "redo passes them over");
+    action(muharrir_history_redo(&h), "", "nothing is left");
+    muharrir_history_drop(&h);
+
+    test_group("record_after_undoing_everything");
+    muharrir_history_init(&h);
+    record(&h, "a");
+    muharrir_history_undo(&h);
+    record(&h, "b");
+    state(&h, "b", 2, 0, "b alone is applied");
+    action(muharrir_history_undo(&h), "b", "undo");
+    state(&h, "", 2, 1, "nothing is");
+    return muharrir_history_drop(&h);
+}
+
+fn page(h: *MuharrirHistory, offset, limit, first, n, what): i64 {
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    fine(muharrir_history_page(h, offset, limit, &out), what);
+    assert_eq(out.len, n, what);
+    var i = 0;
+    while (i < out.len) {
+        assert_eq(_muharrir_buf_at(&out, i), muharrir_history_at(h, first + i), what);
+        i = i + 1;
+    }
+    return muharrir_buf_drop(&out);
+}
+
+fn test_trail(): i64 {
+    var h: MuharrirHistory;
+    muharrir_history_init(&h);
+    test_group("page_returns_slice, page_clamps_offset_and_limit");
+    var i = 0;
+    while (i < 10) {
+        record(&h, "a");
+        i = i + 1;
+    }
+    page(&h, 5, 3, 5, 3, "three from the sixth on");
+    page(&h, 5, -1, 5, 5, "no limit");
+    page(&h, 10, 1, 0, 0, "past the end");
+    page(&h, -1, -1, 0, 0, "far past it");
+    page(&h, 0, 0, 0, 0, "none");
+
+    test_group("entries_preserves_details");
+    var details: cstring = "{\"entity\":42,\"before\":[0,0,0],\"after\":[1,2,3]}";
+    var mine[64];
+    memcpy(&mine, details, strlen(details));
+    var t: MuharrirText;
+    t.data = &mine;
+    t.len = strlen(details);
+    fine(muharrir_history_record(&h, "inspector", "set_position", _muharrir_text_str(&t), 0), "record");
+    memset(&mine, 0, 64);
+    var e = muharrir_history_at(&h, 10);
+    says(entry_details(e), details, "the details are a copy");
+    says(entry_source(e), "inspector", "the source");
+    says(entry_action(e), "set_position", "the kind");
+
+    test_group("a chain that was changed does not verify");
+    assert_eq(muharrir_history_verify(&h), 1, "it does so before");
+    var s: Str = entry_details(muharrir_history_at(&h, 3));
+    store8(str_data(s) + 2, 84);
+    assert_eq(muharrir_history_verify(&h), 0, "one letter of one entry");
+    store8(str_data(s) + 2, 116);
+    assert_eq(muharrir_history_verify(&h), 1, "and back");
+
+    test_group("details that are not JSON");
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    assert_eq(muharrir_history_record(&h, "x", "y", "{nope", &err), MUHARRIR_ERR_JSON, "refused");
+    assert_eq(err.code, MUHARRIR_ERR_JSON, "with the reason");
+    assert_eq(muharrir_history_len(&h), 11, "nothing was recorded");
+    muharrir_error_drop(&err);
+    return muharrir_history_drop(&h);
+}
+
+fn main(): i64 {
+    begin();
+    sakshi_set_level(SK_FATAL);                   # libro says on its own that a chain was changed
+    test_steps();
+    test_trail();
+    kept_by_libro = 3 + 1;
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

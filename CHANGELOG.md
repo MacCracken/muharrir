@@ -1,5 +1,39 @@
 # Changelog
 
+## [Unreleased]
+
+muharrir is a Cyrius library now, for Cyrius 6.7.24. Every feature of the Rust crate 0.24.0 is carried over. Where its results
+and the accurate ones differ, the accurate ones hold, but for expressions, which wait for abaco (Known limits).
+
+### Breaking
+- The Rust crate ends at 0.24.0. [Migrating from Rust](docs/guides/migrating-from-rust.md) says how to move, and
+  [the register](docs/adr/0003-divergences.md) lists each difference with both values.
+- **expr**: stands on abaco 2.8.0 (was 1.1). A remainder takes the sign of the second number: `-7%3` is 2 (was -1).
+  `sign(0)` is 0 (was 1), `factorial(170)` is 7.257415615307999e306 (was 7.257415615307994e306), `mean(0.1,0.2,0.3)` is 0.2 (was
+  0.20000000000000004), and `gcd` and `lcm` refuse what is no integer.
+- **expr**: an infinity or a NaN from a function is `MUHARRIR_ERR_EXPR_NOT_FINITE` (was a "Math error"), an error says less about
+  its reason, and more than 256 signs, `^` or parentheses one inside another are refused.
+- **history**: entries are linked by SHA-256 (libro 2.15), not BLAKE3, and an action's details must be JSON.
+- **notification**: a toast's progress is an f64, rounded once.
+- **selection**: panels are in the order of their names.
+- **hw**: devices are named and ranked by ai-hwaccel 2.5.6.
+
+### Added
+- Four bundles: `dist/muharrir.cyr`, on the standard library alone, `dist/muharrir-expr.cyr`, `dist/muharrir-history.cyr` and
+  `dist/muharrir-hw.cyr`.
+- **expr**: `sigma`, `numdiv`, `mobius`, `carmichael`, `isqrt`, `jacobi`, `modinv` and `modpow`, with abaco 2.8.
+- Results are the same bits on x86_64 and aarch64 Linux and on Windows, but for a few expressions (Known limits).
+- A failed allocation is an error code, and leaves the arguments as they were.
+- **prefs**: `load_or_default` returns why it fell back to the defaults.
+- `scripts/gates.sh`: everything CI runs, with an independent reference on exact integers and MPFR.
+
+### Known limits
+- **expr** does not meet the library's error limit of half a unit in the last place. abaco 2.8.0 rounds at every step, and some of
+  its functions misround or give other bits on aarch64. `tests/golden/expr-open.txt` lists the 691 of 2,254 test expressions that
+  miss, and what is filed with abaco is in
+  [the record](docs/development/issues/2026-12-23-abaco-expressions-miss-the-limit.md).
+- **expr**: memory that runs out inside abaco ends the program.
+
 ## [0.24.0] - 2026-12-19
 
 P(-1) hardening pass: toolchain and dependency refresh, full audit, repairs.

@@ -1,180 +1,54 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run criterion benchmarks, append results to CSV history, and generate benchmarks.md
-# with three-point tracking: baseline, previous, latest.
+# Runs the benchmarks, appends the results to a CSV history, and writes benchmarks.md with three points: the first run,
+# the previous one and this one.
 #
 # Usage:
-#   ./scripts/bench-history.sh              # defaults to bench-history.csv
-#   ./scripts/bench-history.sh results.csv  # custom output file
+#   ./scripts/bench-history.sh              # bench-history.csv
+#   ./scripts/bench-history.sh results.csv  # another history
+#
+# The time recorded is the fastest of a benchmark's runs, which other programs on the machine disturb least.
 
-HISTORY_FILE="${1:-bench-history.csv}"
-BENCHMARKS_MD="benchmarks.md"
-TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-BRANCH=$(git branch --show-current 2>/dev/null || echo "unknown")
+cd "$(dirname "$0")/.."
+HISTORY="${1:-bench-history.csv}"
+OUT=benchmarks.md
+NOW=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+COMMIT=$(git rev-parse --short HEAD 2> /dev/null || echo unknown)
+[ -z "$(git status --porcelain -- src tests cyrius.cyml 2> /dev/null)" ] || COMMIT="$COMMIT+"      # + for changes on top
+BRANCH=$(git branch --show-current 2> /dev/null || echo unknown)
 
-# Create header if file doesn't exist
-if [ ! -f "$HISTORY_FILE" ]; then
-    echo "timestamp,commit,branch,benchmark,estimate_ns" > "$HISTORY_FILE"
-fi
+LOG=$(cyrius bench tests 2>&1) || { echo "$LOG"; echo "the benchmarks failed: nothing recorded" >&2; exit 1; }
+echo "$LOG" | grep -E '^  \w+: .* avg \(min=' || { echo "no benchmark in the output: nothing recorded" >&2; exit 1; }
 
-echo "╔══════════════════════════════════════════╗"
-echo "║       muharrir benchmark suite           ║"
-echo "╠══════════════════════════════════════════╣"
-echo "║  commit: $COMMIT                          ║"
-echo "║  branch: $BRANCH                            ║"
-echo "║  date:   $TIMESTAMP   ║"
-echo "╚══════════════════════════════════════════╝"
-echo ""
+[ -f "$HISTORY" ] || echo "timestamp,commit,branch,benchmark,estimate_ns" > "$HISTORY"
+echo "$LOG" | sed -nE 's/^  (\w+): .* avg \(min=([0-9.]+)(ns|us|ms|s) .*/\1 \2 \3/p' |
+    awk -v head="$NOW,$COMMIT,$BRANCH" 'BEGIN { u["ns"] = 1; u["us"] = 1e3; u["ms"] = 1e6; u["s"] = 1e9 }
+        { printf "%s,%s,%.3f\n", head, $1, $2 * u[$3] }' >> "$HISTORY"
 
-# Run benchmarks and capture output, stripping ANSI escape codes
-BENCH_OUTPUT=$(cargo bench --bench benchmarks 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
-
-# Show full output
-echo "$BENCH_OUTPUT"
-echo ""
-
-# Collect results for CSV and markdown
-declare -a BENCH_NAMES=()
-declare -a BENCH_NS=()
-declare -a BENCH_DISPLAY=()
-
-PREV_LINE=""
-while IFS= read -r line; do
-    if [[ "$line" == *"time:"*"["* ]]; then
-        BENCH_NAME=$(echo "$line" | sed -E 's/[[:space:]]*time:.*//' | xargs)
-        if [ -z "$BENCH_NAME" ]; then
-            BENCH_NAME=$(echo "$PREV_LINE" | xargs)
-        fi
-
-        VALS=$(echo "$line" | sed -E 's/.*\[(.+)\]/\1/')
-        MEDIAN=$(echo "$VALS" | awk '{print $3}')
-        UNIT=$(echo "$VALS" | awk '{print $4}')
-
-        # Normalize to nanoseconds
-        case "$UNIT" in
-            ps)  NS=$(echo "$MEDIAN" | awk '{printf "%.4f", $1 / 1000}') ;;
-            ns)  NS="$MEDIAN" ;;
-            µs|us)  NS=$(echo "$MEDIAN" | awk '{printf "%.4f", $1 * 1000}') ;;
-            ms)  NS=$(echo "$MEDIAN" | awk '{printf "%.4f", $1 * 1000000}') ;;
-            s)   NS=$(echo "$MEDIAN" | awk '{printf "%.4f", $1 * 1000000000}') ;;
-            *)   NS="$MEDIAN" ;;
-        esac
-
-        # Human-readable display value
-        DISPLAY="${MEDIAN} ${UNIT}"
-
-        echo "${TIMESTAMP},${COMMIT},${BRANCH},${BENCH_NAME},${NS}" >> "$HISTORY_FILE"
-        BENCH_NAMES+=("$BENCH_NAME")
-        BENCH_NS+=("$NS")
-        BENCH_DISPLAY+=("$DISPLAY")
-    fi
-    PREV_LINE="$line"
-done <<< "$BENCH_OUTPUT"
-
-COUNT=${#BENCH_NAMES[@]}
-
-# ---------------------------------------------------------------------------
-# Three-point tracking: baseline (first run), previous, latest
-# ---------------------------------------------------------------------------
-
-# Get distinct timestamps from CSV (skip header)
-mapfile -t ALL_TIMESTAMPS < <(tail -n +2 "$HISTORY_FILE" | cut -d',' -f1 | sort -u)
-NUM_RUNS=${#ALL_TIMESTAMPS[@]}
-
-BASELINE_TS="${ALL_TIMESTAMPS[0]}"
-if [ "$NUM_RUNS" -ge 3 ]; then
-    PREV_TS="${ALL_TIMESTAMPS[$((NUM_RUNS - 2))]}"
-elif [ "$NUM_RUNS" -ge 2 ]; then
-    PREV_TS="${ALL_TIMESTAMPS[$((NUM_RUNS - 2))]}"
-else
-    PREV_TS=""
-fi
-LATEST_TS="${ALL_TIMESTAMPS[$((NUM_RUNS - 1))]}"
-
-# Helper: look up a benchmark value from a specific timestamp
-lookup_ns() {
-    local ts="$1" bench="$2"
-    grep "^${ts}," "$HISTORY_FILE" | grep ",${bench}," | tail -1 | cut -d',' -f5
-}
-
-# Helper: format ns value for display
-format_ns() {
-    local ns="$1"
-    if [ -z "$ns" ]; then
-        echo "—"
-        return
-    fi
-    echo "$ns" | awk '{
-        v = $1 + 0;
-        if (v < 1)        printf "%.2f ps", v * 1000;
-        else if (v < 1000) printf "%.2f ns", v;
-        else if (v < 1000000) printf "%.2f µs", v / 1000;
-        else               printf "%.2f ms", v / 1000000;
-    }'
-}
-
-# Get baseline and latest commit info
-BASELINE_COMMIT=$(grep "^${BASELINE_TS}," "$HISTORY_FILE" | head -1 | cut -d',' -f2)
-LATEST_COMMIT=$(grep "^${LATEST_TS}," "$HISTORY_FILE" | head -1 | cut -d',' -f2)
-
-# Generate benchmarks.md with three-point tracking
-{
-    echo "# Benchmarks"
-    echo ""
-    echo "Three-point tracking: **baseline** (first run) / **previous** / **latest**"
-    echo ""
-    echo "| Point | Date | Commit |"
-    echo "|-------|------|--------|"
-    echo "| Baseline | ${BASELINE_TS} | \`${BASELINE_COMMIT}\` |"
-    if [ -n "$PREV_TS" ] && [ "$PREV_TS" != "$BASELINE_TS" ] && [ "$PREV_TS" != "$LATEST_TS" ]; then
-        PREV_COMMIT=$(grep "^${PREV_TS}," "$HISTORY_FILE" | head -1 | cut -d',' -f2)
-        echo "| Previous | ${PREV_TS} | \`${PREV_COMMIT}\` |"
-    fi
-    echo "| Latest | ${LATEST_TS} | \`${LATEST_COMMIT}\` |"
-    echo ""
-
-    CURRENT_GROUP=""
-    for i in $(seq 0 $((COUNT - 1))); do
-        NAME="${BENCH_NAMES[$i]}"
-        GROUP=$(echo "$NAME" | cut -d'/' -f1)
-        BENCH=$(echo "$NAME" | cut -d'/' -f2)
-
-        if [ "$GROUP" != "$CURRENT_GROUP" ]; then
-            if [ -n "$CURRENT_GROUP" ]; then
-                echo ""
-            fi
-            echo "## ${GROUP}"
-            echo ""
-            if [ -n "$PREV_TS" ] && [ "$PREV_TS" != "$BASELINE_TS" ] && [ "$PREV_TS" != "$LATEST_TS" ]; then
-                echo "| Benchmark | Baseline | Previous | Latest |"
-                echo "|-----------|----------|----------|--------|"
-            else
-                echo "| Benchmark | Baseline | Latest |"
-                echo "|-----------|----------|--------|"
-            fi
-            CURRENT_GROUP="$GROUP"
-        fi
-
-        BASE_VAL=$(format_ns "$(lookup_ns "$BASELINE_TS" "$NAME")")
-        LATEST_VAL=$(format_ns "$(lookup_ns "$LATEST_TS" "$NAME")")
-
-        if [ -n "$PREV_TS" ] && [ "$PREV_TS" != "$BASELINE_TS" ] && [ "$PREV_TS" != "$LATEST_TS" ]; then
-            PREV_VAL=$(format_ns "$(lookup_ns "$PREV_TS" "$NAME")")
-            echo "| \`${BENCH}\` | ${BASE_VAL} | ${PREV_VAL} | ${LATEST_VAL} |"
-        else
-            echo "| \`${BENCH}\` | ${BASE_VAL} | ${LATEST_VAL} |"
-        fi
-    done
-    echo ""
-    echo "---"
-    echo ""
-    echo "Generated by \`./scripts/bench-history.sh\`. Full history in \`bench-history.csv\`."
-} > "$BENCHMARKS_MD"
-
-echo "════════════════════════════════════════════"
-echo "  ${COUNT} benchmarks recorded (${NUM_RUNS} runs in history)"
-echo "  CSV:      ${HISTORY_FILE}"
-echo "  Markdown: ${BENCHMARKS_MD}"
-echo "════════════════════════════════════════════"
+awk -F, '
+    function show(ns) {
+        if (ns == "") return "—"
+        if (ns < 1e3) return sprintf("%.0f ns", ns)
+        if (ns < 1e6) return sprintf("%.2f µs", ns / 1e3)
+        return sprintf("%.2f ms", ns / 1e6)
+    }
+    NR == 1 { next }
+    !($1 in seen) { seen[$1] = 1; run[++runs] = $1; commit[$1] = $2 }
+    { t[$1, $4] = $5; if (!($4 in known)) { known[$4] = 1; name[++names] = $4 } }
+    END {
+        print "# Benchmarks\n\nThe fastest run of each benchmark. Written by `scripts/bench-history.sh`.\n"
+        a = run[1]; b = runs > 2 ? run[runs - 1] : ""; c = run[runs]
+        print "| Point | Date | Commit |\n|---|---|---|"
+        print "| First | " a " | `" commit[a] "` |"
+        if (b != "") print "| Previous | " b " | `" commit[b] "` |"
+        print "| Latest | " c " | `" commit[c] "` |\n"
+        print "| Benchmark | First | Previous | Latest |\n|---|---|---|---|"
+        for (i = 1; i <= names; i++) {
+            n = name[i]
+            print "| `" n "` | " show(t[a, n]) " | " (b == "" ? "—" : show(t[b, n])) " | " show(t[c, n]) " |"
+        }
+        printf "\n%d benchmarks, %d runs in the history.\n", names, runs
+    }' "$HISTORY" > "$OUT"
+tail -1 "$OUT"
+echo "written: $HISTORY, $OUT"

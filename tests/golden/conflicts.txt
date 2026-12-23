@@ -1,0 +1,56 @@
+0.1+0.2	3fd3333333333334	3fd3333333333333
+0.1+0.2-0.3	3c90000000000000	0000000000000000
+1e16+1-1e16	0000000000000000	3ff0000000000000
+0.1*3	3fd3333333333334	3fd3333333333333
+sin(pi)	3ca1a62633145c07	0000000000000000
+cos(pi/2)	3c91a62633145c07	0000000000000000
+tan(pi)	bca1a62633145c07	0000000000000000
+tan(pi/2)	434d02967c31cdb5	!17 eval error: Math error: tan produced infinite result
+sin(pi/4)	3fe6a09e667f3bcc	3fe6a09e667f3bcd
+sin(pi/6)	3fdfffffffffffff	3fe0000000000000
+1/sin(pi)	433d02967c31cdb5	!13 eval error: Division by zero
+sqrt(2)^2	4000000000000001	4000000000000000
+sqrt(3)^2	4007ffffffffffff	4008000000000000
+sqrt(2)*sqrt(2)-2	3cc0000000000000	0000000000000000
+1e308*10/100	!11 result is not a finite number: inf	7fac7b1f3cac7433
+1e200*1e200/1e200	!11 result is not a finite number: inf	6974e718d7d7625a
+1/(1e308*10)	0000000000000000	0000b8157268fdaf
+exp(1000)*0	!17 eval error: Math error: exp produced infinite result	0000000000000000
+exp(710)/exp(700)	!17 eval error: Math error: exp produced infinite result	40d5829dcf950560
+5.5 % 0.1	3fb9999999999984	0000000000000000
+1 % 0.1	3fb9999999999996	0000000000000000
+stddev(1e200,-1e200)	!17 eval error: Math error: stddev produced infinite result	6974e718d7d7625a
+median(1.7e308,1.7e308)	!17 eval error: Math error: median produced infinite result	7fee42d130773b76
+mean(1.7e308,1.7e308)	!17 eval error: Math error: mean produced infinite result	7fee42d130773b76
+mean(0.1,0.2,0.3)	3fc999999999999b	3fc999999999999a
+isprime(18446744073709551557)	0000000000000000	3ff0000000000000
+isprime(618970019642690137449562111)	0000000000000000	!17 eval error: Math error: isprime requires an integer below 3317044064679887385961981
+prevprime(1e20)	43f0000000000000	4415af1d78b58c40
+factorial(170)	7fa4ab7864418635	7fa4ab7864418639
+gcd(1e300,6)	4008000000000000	4000000000000000
+gcd(35.406,4)	3ff0000000000000	!17 eval error: Math error: gcd requires integers
+lcm(9007199254740993,2)	4340000000000000	4350000000000000
+lcm(e,.5)	0000000000000000	!17 eval error: Math error: lcm requires integers
+atan2(-0,-1)	c00921fb54442d18	400921fb54442d18
+sign(0)	3ff0000000000000	0000000000000000
+acosh(1.0001)	3f8cf67d7ec0d4e5	3f8cf67d7ec0d6a6
+atanh(0.5)	3fe193ea7aad030a	3fe193ea7aad030b
+cosh(710.4)	7feda98a7371610b	7feda98a737161c9
+sinh(1e-5)	3ee4f8b588e4e940	3ee4f8b588e4e93f
+tanh(1e-5)	3ee4f8b588e06854	3ee4f8b588e06853
+sin(1e308)	3fdd0472b6b4d936	bfe93412dfd05c31
+5^e	4053dbabc5c7c0be	4053dbabc5c7c0c0
+min(1,(-8)^0.5)	3ff0000000000000	!11 result is not a finite number: NaN
+max(1,(-8)^0.5)	3ff0000000000000	!11 result is not a finite number: NaN
+tan(7*pi/2)	432093c3b4aebeb0	!17 eval error: Math error: tan produced infinite result
+factorial(sqrt(3)^2)	!17 eval error: Math error: factorial requires integer 0..=170	4018000000000000
+fib(sqrt(5)^2)	!17 eval error: Math error: fibonacci requires integer 0..=93	4014000000000000
+log10(921e4147)	!17 eval error: Math error: log10 produced infinite result	40b035f6d9b8188c
+ln(4^4732)	!17 eval error: Math error: ln produced infinite result	40b99ff1e611946e
+min(10,exp(1194))	!17 eval error: Math error: exp produced infinite result	4024000000000000
+fract(52^367)	!17 eval error: Math error: fract produced undefined result (NaN)	0000000000000000
+round(0.5-2^-60)	3ff0000000000000	0000000000000000
+4.35*100	407b2fffffffffff	407b300000000000
+1.005*1000	408f67ffffffffff	408f680000000000
+0.7+0.1+0.3	3ff1999999999999	3ff199999999999a
+100*1.1	405b800000000001	405b800000000000

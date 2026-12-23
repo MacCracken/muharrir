@@ -1,0 +1,237 @@
+# recent.tcyr — the recent files of 0.24.0's `recent`: its 14 tests, paths compared as Rust compares them, and the JSON.
+
+include "tests/core.cyr"
+
+# Checks the entries, with a blank between them.
+fn holds(r: *MuharrirRecentFiles, want: cstring, what): i64 {
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    var i = 0;
+    while (i < muharrir_recent_len(r)) {
+        if (i > 0) { fine(_muharrir_buf_cstr(&out, " "), what); }
+        fine(muharrir_buf_put(&out, muharrir_recent_entry(r, i)), what);
+        i = i + 1;
+    }
+    says(muharrir_buf_str(&out), want, what);
+    return muharrir_buf_drop(&out);
+}
+
+fn add(r: *MuharrirRecentFiles, path: Str): i64 { return fine(muharrir_recent_add(r, path), "add"); }
+
+fn test_list(): i64 {
+    var r: MuharrirRecentFiles;
+    test_group("new_is_empty, default_is_empty, add_and_query");
+    muharrir_recent_init(&r);
+    assert_eq(muharrir_recent_is_empty(&r), 1, "empty at first");
+    assert_eq(muharrir_recent_max_entries(&r), 10, "the limit");
+    assert_eq(muharrir_recent_most_recent(&r), 0, "nothing is the newest");
+    add(&r, "/projects/a.proj");
+    add(&r, "/projects/b.proj");
+    assert_eq(muharrir_recent_len(&r), 2, "two");
+    says(muharrir_recent_most_recent(&r), "/projects/b.proj", "the newest");
+    holds(&r, "/projects/b.proj /projects/a.proj", "newest first");
+
+    test_group("clear, add_deduplicates_and_moves_to_front, remove");
+    muharrir_recent_clear(&r);
+    assert_eq(muharrir_recent_is_empty(&r), 1, "cleared");
+    add(&r, "/a");
+    add(&r, "/b");
+    add(&r, "/c");
+    add(&r, "/a");
+    holds(&r, "/a /c /b", "/a moved to the front");
+    fine(muharrir_recent_add(&r, muharrir_recent_entry(&r, 2)), "add an entry of the list itself");
+    holds(&r, "/b /a /c", "it moves too");
+    muharrir_recent_remove(&r, "/a");
+    holds(&r, "/b /c", "/a is gone");
+    muharrir_recent_remove(&r, "/x");
+    holds(&r, "/b /c", "removing what is not there does nothing");
+    muharrir_recent_drop(&r);
+
+    test_group("max_entries_cap, with_max_zero, with_max_large, with_max_unlimited_does_not_preallocate");
+    muharrir_recent_init_with(&r, 3);
+    add(&r, "/a");
+    add(&r, "/b");
+    add(&r, "/c");
+    add(&r, "/d");
+    holds(&r, "/d /c /b", "the oldest left");
+    muharrir_recent_drop(&r);
+    muharrir_recent_init_with(&r, 0);
+    add(&r, "/a");
+    assert_eq(muharrir_recent_is_empty(&r), 1, "a limit of 0 keeps nothing");
+    muharrir_recent_drop(&r);
+    muharrir_recent_init_with(&r, 10000);
+    assert_eq(muharrir_recent_max_entries(&r), 10000, "a large limit");
+    muharrir_recent_init_with(&r, -1);
+    add(&r, "/a");
+    assert_eq(muharrir_recent_max_entries(&r), -1, "usize::MAX is no limit");
+    assert_eq(muharrir_recent_len(&r), 1, "and keeps what comes");
+    return muharrir_recent_drop(&r);
+}
+
+# Checks how two paths compare, both ways round.
+fn compares(a: Str, b: Str, want, what): i64 {
+    assert_eq(_muharrir_path_cmp(a, b), want, what);
+    return assert_eq(_muharrir_path_cmp(b, a), 0 - want, what);
+}
+
+# Rust's `Path` compares components: std::path's documentation of `components` says which bytes make none.
+fn test_paths(): i64 {
+    test_group("paths are the same by their components");
+    compares("/a/b", "/a/b", 0, "the same bytes");
+    compares("/a//b", "/a/b", 0, "a slash twice");
+    compares("/a/./b", "/a/b", 0, "a dot between");
+    compares("/a/b/", "/a/b", 0, "a slash at the end");
+    compares("/a/b/.", "/a/b", 0, "a dot at the end");
+    compares("//a", "/a", 0, "two slashes at the root");
+    compares("/.", "/", 0, "the root and a dot");
+    compares("./a", "a", -1, "a dot at the start counts");
+    compares("./a", "./a/", 0, "on both sides alike");
+    compares("/a/../b", "/b", -1, "two dots count");
+    compares("/a", "a", -1, "an absolute path is before a relative one");
+    compares("/a", "/a/b", -1, "a path is before what is in it");
+    compares("/a/b", "/a-b", -1, "and components decide, not bytes");
+    compares("/a/.b", "/a/b", -1, "a name may start with a dot");
+    compares("", "", 0, "nothing");
+    compares("", ".", -1, "is before a dot");
+    var r: MuharrirRecentFiles;
+    muharrir_recent_init(&r);
+    add(&r, "/p/x");
+    add(&r, "/p//x/");
+    holds(&r, "/p//x/", "the list keeps the way it was written last");
+    muharrir_recent_remove(&r, "/p/./x");
+    assert_eq(muharrir_recent_is_empty(&r), 1, "and removes it by any");
+    return muharrir_recent_drop(&r);
+}
+
+fn test_prune(): i64 {
+    test_group("prune_missing_removes_nonexistent");
+    var r: MuharrirRecentFiles;
+    muharrir_recent_init(&r);
+    add(&r, "nonexistent/path/that/does/not/exist");
+    add(&r, "tests/core.cyr");
+    add(&r, "tests/no_such_file.cyr");
+    add(&r, "");
+    var broken[6];
+    memcpy(&broken, "src/\0x", 6);
+    var s: MuharrirText;
+    s.data = &broken;
+    s.len = 6;
+    fine(muharrir_recent_add(&r, _muharrir_text_str(&s)), "a path with a NUL cannot be looked at");
+    muharrir_recent_prune_missing(&r);
+    assert_eq(muharrir_recent_len(&r), 2, "two are left");
+    assert_eq(str_len(muharrir_recent_entry(&r, 0)), 6, "the one that cannot be looked at");
+    says(muharrir_recent_entry(&r, 1), "tests/core.cyr", "and the one that is there");
+    return muharrir_recent_drop(&r);
+}
+
+fn test_json(): i64 {
+    var r: MuharrirRecentFiles;
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    test_group("serde_roundtrip");
+    muharrir_recent_init_with(&r, 5);
+    add(&r, "/x");
+    add(&r, "/y");
+    fine(muharrir_recent_to_json(&r, &out), "to_json");
+    says(muharrir_buf_str(&out), "{\"entries\":[\"/y\",\"/x\"],\"max_entries\":5}", "the JSON");
+    var q: MuharrirRecentFiles;
+    muharrir_recent_init(&q);
+    add(&q, "/old");
+    fine(muharrir_recent_from_json(&q, muharrir_buf_str(&out), 0), "from_json");
+    holds(&q, "/y /x", "read back");
+    assert_eq(muharrir_recent_max_entries(&q), 5, "with the limit");
+    out.len = 0;
+
+    test_group("deserialize_restores_cap_and_dedup");
+    fine(muharrir_recent_from_json(&q, "{\"entries\":[\"/a\",\"/b\",\"/a\",\"/c\"],\"max_entries\":2}", 0),
+      "from_json");
+    holds(&q, "/a /b", "the first two that differ");
+    fine(muharrir_recent_from_json(&q, "{\"entries\":[\"/b\",\"/a\",\"/b/\",\"/c\"],\"max_entries\":9}", 0),
+      "from_json");
+    holds(&q, "/b /a /c", "the first way of writing one stays");
+    fine(muharrir_recent_from_json(&q, "{\"entries\":[\"/a\"],\"max_entries\":0}", 0), "from_json");
+    holds(&q, "", "a limit of 0");
+    fine(muharrir_recent_from_json(&q, "{\"entries\":[],\"max_entries\":18446744073709551615}", 0), "from_json");
+    assert_eq(muharrir_recent_max_entries(&q), -1, "usize::MAX");
+
+    test_group("non_utf8_path_does_not_block_serialization");
+    muharrir_recent_clear(&r);
+    add(&r, "/ok");
+    add(&r, "/bad\xff");
+    assert_eq(muharrir_recent_len(&r), 2, "both are in the list");
+    fine(muharrir_recent_to_json(&r, &out), "to_json");
+    wrote(&out, "{\"entries\":[\"/ok\"],\"max_entries\":5}", "one is in the JSON");
+
+    test_group("JSON that is not a list of files");
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    add(&q, "/kept");
+    muharrir_recent_from_json(&q, "{\"entries\":[1],\"max_entries\":2}", &err);
+    fails(&err, MUHARRIR_ERR_JSON, "json error: entries: expected a string", "an entry that is a number");
+    muharrir_recent_from_json(&q, "{\"entries\":[]}", &err);
+    fails(&err, MUHARRIR_ERR_JSON, "json error: max_entries: missing", "no limit");
+    holds(&q, "/kept", "the list is as it was");
+    muharrir_recent_drop(&q);
+    muharrir_recent_drop(&r);
+    return muharrir_buf_drop(&out);
+}
+
+# RFC 3629, section 4, has the byte sequences that are UTF-8.
+fn test_utf8(): i64 {
+    test_group("which bytes are UTF-8");
+    assert_eq(_muharrir_is_utf8(""), 1, "none");
+    assert_eq(_muharrir_is_utf8("plain"), 1, "ASCII");
+    assert_eq(_muharrir_is_utf8("\xc2\x80 \xdf\xbf"), 1, "two bytes, the ends");
+    assert_eq(_muharrir_is_utf8("\xe0\xa0\x80 \xed\x9f\xbf \xee\x80\x80 \xef\xbf\xbf"), 1, "three bytes, the ends");
+    assert_eq(_muharrir_is_utf8("\xf0\x90\x80\x80 \xf4\x8f\xbf\xbf"), 1, "four bytes, the ends");
+    assert_eq(_muharrir_is_utf8("\x80"), 0, "a byte that continues nothing");
+    assert_eq(_muharrir_is_utf8("\xc1\xbf"), 0, "two bytes for what one can say");
+    assert_eq(_muharrir_is_utf8("\xe0\x9f\xbf"), 0, "three for what two can");
+    assert_eq(_muharrir_is_utf8("\xf0\x8f\xbf\xbf"), 0, "four for what three can");
+    assert_eq(_muharrir_is_utf8("\xed\xa0\x80"), 0, "a surrogate");
+    assert_eq(_muharrir_is_utf8("\xf4\x90\x80\x80"), 0, "past U+10FFFF");
+    assert_eq(_muharrir_is_utf8("\xf5\x80\x80\x80"), 0, "far past it");
+    assert_eq(_muharrir_is_utf8("\xe2\x82"), 0, "cut short");
+    return assert_eq(_muharrir_is_utf8("\xe2\x82x"), 0, "broken off");
+}
+
+fn test_no_memory(): i64 {
+    test_group("without memory");
+    var r: MuharrirRecentFiles;
+    muharrir_recent_init(&r);
+    var refused = 0;
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 10) {
+        assert_eq(muharrir_recent_len(&r), 0, "nothing is half there");
+        fl_fail_after(refused);
+        e = muharrir_recent_add(&r, "/a");
+        fl_fail_after(-1);
+        refused = refused + 1;
+    }
+    fine(e, "add once there is enough");
+    refused = 0;
+    e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 50) {
+        holds(&r, "/a", "the list is as it was");
+        fl_fail_after(refused);
+        e = muharrir_recent_from_json(&r, "{\"entries\":[\"/x\",\"/y\",\"/x\"],\"max_entries\":9}", 0);
+        fl_fail_after(-1);
+        refused = refused + 1;
+    }
+    fine(e, "from_json once there is enough");
+    holds(&r, "/x /y", "the new list");
+    return muharrir_recent_drop(&r);
+}
+
+fn main(): i64 {
+    begin();
+    test_list();
+    test_paths();
+    test_prune();
+    test_json();
+    test_utf8();
+    test_no_memory();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

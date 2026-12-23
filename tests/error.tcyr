@@ -1,0 +1,62 @@
+# error.tcyr — the errors' codes and texts: 0.24.0's `Error`, `ExprError`, `PrefsError`, and abaco's `EvalError`.
+
+include "tests/core.cyr"
+
+# Checks the text of an error of this code with the message "why".
+fn shows(code, want: cstring): i64 {
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    assert_eq(muharrir_error_set(&err, code, "why"), code, "set returns the code");
+    return fails(&err, code, want, want);
+}
+
+fn main(): i64 {
+    begin();
+    test_group("each error's text is Rust's");
+    shows(MUHARRIR_ERR_EXPR, "expression error: why");
+    shows(MUHARRIR_ERR_HISTORY, "history error: why");
+    shows(MUHARRIR_ERR_COMMAND, "command error: why");
+    shows(MUHARRIR_ERR_SERDE, "serialization error: why");
+    shows(MUHARRIR_ERR_IO, "io error: why");
+    shows(MUHARRIR_ERR_JSON, "json error: why");
+    shows(MUHARRIR_ERR_EXPR_UNSUPPORTED, "function not supported in editor fields: why");
+    shows(MUHARRIR_ERR_EXPR_PARSE_FAILED, "cannot parse: why");
+    shows(MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, "eval error: Unknown function: why");
+    shows(MUHARRIR_ERR_EVAL_UNKNOWN_VARIABLE, "eval error: Unknown variable: why");
+    shows(MUHARRIR_ERR_EVAL_PARSE, "eval error: Parse error: why");
+    shows(MUHARRIR_ERR_EVAL_MATH, "eval error: Math error: why");
+
+    test_group("those that say it all without a message");
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    fails(&err, MUHARRIR_ERR_NONE, "no error", "none");
+    muharrir_error_set(&err, MUHARRIR_ERR_EXPR_EMPTY, "");
+    fails(&err, MUHARRIR_ERR_EXPR_EMPTY, "empty expression", "empty");
+    muharrir_error_set(&err, MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO, "");
+    fails(&err, MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO, "eval error: Division by zero", "division");
+    muharrir_error_set(&err, MUHARRIR_ERR_EVAL_INVALID, "");
+    fails(&err, MUHARRIR_ERR_EVAL_INVALID, "eval error: Invalid expression", "invalid");
+    muharrir_error_set(&err, MUHARRIR_ERR_OUT_OF_MEMORY, "");
+    fails(&err, MUHARRIR_ERR_OUT_OF_MEMORY, "out of memory", "memory");
+    muharrir_error_set(&err, 99, "");
+    fails(&err, 99, "unknown error", "a code that is none");
+
+    test_group("eval_error_exposes_its_source: which codes are the evaluator's");
+    var code = 0;
+    while (code < 25) {
+        assert_eq(muharrir_error_is_eval(code), code >= 13 && code <= 18, "is_eval");
+        code = code + 1;
+    }
+
+    test_group("without memory");
+    var refused = muharrir_error_set(&err, MUHARRIR_ERR_IO, "");
+    fl_fail_after(0);
+    refused = muharrir_error_set(&err, MUHARRIR_ERR_IO, "a message that has no room");
+    fl_fail_after(-1);
+    assert_eq(refused, MUHARRIR_ERR_IO, "the code still says what happened");
+    fails(&err, MUHARRIR_ERR_IO, "io error: ", "without its message");
+    assert_eq(muharrir_error_set(0, MUHARRIR_ERR_IO, "why"), MUHARRIR_ERR_IO, "no record to write in");
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

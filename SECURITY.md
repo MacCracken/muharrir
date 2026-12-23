@@ -23,7 +23,7 @@ responsibly through **GitHub Security Advisories**:
 
 ## Scope
 
-This policy covers the `muharrir` crate and its published API. Vulnerabilities
+This policy covers the muharrir library and its public functions. Vulnerabilities
 in dependencies should be reported to the respective upstream projects (and
 flagged here if they affect muharrir users).
 

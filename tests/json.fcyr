@@ -1,0 +1,214 @@
+# json.fcyr — damaged JSON through every reader of the core bundle, under `cyrius fuzz --poison=ab --bounds`.
+#
+# Each input is a document with a few bytes changed, cut short, or random bytes. One that is read is written and read
+# again to the same bytes; a refused one gives a reason and leaves the value as it was; and neither leaves a block
+# behind. One input in four is read with memory that runs out.
+
+include "src/owned.cyr"
+include "src/error.cyr"
+include "src/logging.cyr"
+include "src/json.cyr"
+include "src/hierarchy.cyr"
+include "src/inspector.cyr"
+include "src/command.cyr"
+include "src/notification.cyr"
+include "src/selection.cyr"
+include "src/dirty.cyr"
+include "src/recent.cyr"
+include "src/prefs.cyr"
+
+const ROUNDS = 24000;
+const ROOM = 600;
+const FORMS = 4;
+
+var state = 0x2545F4914F6CDD1D;
+var bad = 0;
+var read = 0;
+var short_of = 0;
+
+# The next pseudo-random integer in 0 to n - 1 (xorshift64*).
+fn below(n): i64 {
+    state = state ^ (state >> 12);
+    state = state ^ (state << 25);
+    state = state ^ (state >> 27);
+    return ((state * 0x2545F4914F6CDD1D) >> 1) % n;
+}
+
+# Counts a broken promise, and says which the first few times.
+fn expect(held, what: cstring): i64 {
+    if (held == 1) { return 0; }
+    bad = bad + 1;
+    if (bad <= 10) { println(what); }
+    return 0;
+}
+
+# The documents of each form to start from, two each. The first of each is what `was` holds.
+fn seed(k): cstring {
+    match k {
+        0 => { return "[{\"id\":1,\"name\":\"a\",\"children\":[],\"depth\":0}]"; }
+        1 => {
+            return "[{\"id\":1,\"name\":\"root\",\"children\":[{\"id\":18446744073709551615,\"name\":\"\\u00e9\\n\","
+                + "\"children\":[],\"depth\":1}],\"depth\":0} , {\"depth\":0,\"children\":[],\"name\":\"\",\"id\":7}]";
+        }
+        2 => { return "{\"panels\":{\"log\":true}}"; }
+        3 => { return " {\"panels\" : {\"b\":true,\"a\":false,\"b\":false,\"\\\"\":true}} "; }
+        4 => { return "{\"entries\":[\"/a\"],\"max_entries\":3}"; }
+        5 => {
+            return "{\"entries\":[\"/a\",\"b/./c\",\"/a/\",\"b/c\",\"\\ud83d\\ude00\"],"
+                + "\"max_entries\":18446744073709551615}";
+        }
+        6 => { return "{\"message\":\"m\",\"severity\":\"Info\",\"source\":\"s\",\"seq\":0}"; }
+        _ => {
+            return "{\"seq\":18446744073709551615,\"source\":\"\",\"severity\":\"Error\","
+                + "\"message\":\"\\t\\u0001\",\"x\":[{}]}";
+        }
+    }
+    return "";
+}
+
+# Fills `buf`, of `cap` bytes, with an input for `form`: one of its seeds under up to four edits, or one time in eight
+# random bytes. Returns its length.
+fn input(buf, cap, form): i64 {
+    var n = 0;
+    if (below(8) == 0) {
+        n = below(40);
+        var i = 0;
+        while (i < n) {
+            store8(buf + i, below(256));
+            i = i + 1;
+        }
+        return n;
+    }
+    var s = seed(2 * form + below(2));
+    n = strlen(s);
+    memcpy(buf, s, n);
+    var edits = below(5);
+    while (edits > 0) {
+        var at = below(n + 1);
+        var what = below(4);
+        var c = below(256);
+        if (below(4) > 0) { c = load8("{}[]:,\"\\0123456789.eE+-ntua= \t" + below(31)); }
+        if (what == 0 && at < n) { store8(buf + at, c); }
+        if (what == 1 && at < n) {
+            memmove(buf + at, buf + at + 1, n - at - 1);
+            n = n - 1;
+        }
+        if (what == 2 && n < cap) {
+            memmove(buf + at + 1, buf + at, n - at);
+            store8(buf + at, c);
+            n = n + 1;
+        }
+        if (what == 3 && below(4) == 0) { n = at; }
+        edits = edits - 1;
+    }
+    return n;
+}
+
+# A value of any form, which `form` tells: its type's own functions behind one name each.
+fn init(form, v): i64 {
+    match form {
+        0 => { return muharrir_hierarchy_init(v); }
+        1 => { return muharrir_panels_init(v); }
+        2 => { return muharrir_recent_init(v); }
+        _ => { return muharrir_notification_init(v); }
+    }
+    return 0;
+}
+fn drop(form, v): i64 {
+    match form {
+        0 => { return muharrir_hierarchy_drop(v); }
+        1 => { return muharrir_panels_drop(v); }
+        2 => { return muharrir_recent_drop(v); }
+        _ => { return muharrir_notification_drop(v); }
+    }
+    return 0;
+}
+fn from_json(form, v, text: Str, err: *MuharrirError): i64 {
+    match form {
+        0 => { return muharrir_hierarchy_from_json(v, text, err); }
+        1 => { return muharrir_panels_from_json(v, text, err); }
+        2 => { return muharrir_recent_from_json(v, text, err); }
+        _ => { return muharrir_notification_from_json(v, text, err); }
+    }
+    return 0;
+}
+fn to_json(form, v, out: *MuharrirBuf): i64 {
+    match form {
+        0 => { return muharrir_hierarchy_to_json(v, out); }
+        1 => { return muharrir_panels_to_json(v, out); }
+        2 => { return muharrir_recent_to_json(v, out); }
+        _ => { return muharrir_notification_to_json(v, out); }
+    }
+    return 0;
+}
+
+# 1 when the value's JSON is `want`, or, when `want` is 0, adds it to `out` instead.
+fn says(form, v, want, n, out: *MuharrirBuf): i64 {
+    if (want == 0) { return to_json(form, v, out) == MUHARRIR_ERR_NONE; }
+    var b: MuharrirBuf;
+    muharrir_buf_init(&b);
+    var ok = to_json(form, v, &b) == MUHARRIR_ERR_NONE && b.len == n;
+    if (ok) { ok = memeq(b.ptr, want, n); }
+    muharrir_buf_drop(&b);
+    return ok;
+}
+
+# One input: `n` bytes at `p`.
+fn round(form, p, n, starved): i64 {
+    var live = fl_live_count();
+    var was = seed(2 * form);
+    var v: i64[16];
+    init(form, &v);
+    expect(from_json(form, &v, str_from(was), 0) == MUHARRIR_ERR_NONE, "a sound document is read");
+    var t: MuharrirText;
+    t.data = p;
+    t.len = n;
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    if (starved == 1) { fl_fail_after(below(12)); }
+    var e = from_json(form, &v, _muharrir_text_str(&t), &err);
+    fl_fail_after(-1);
+    expect(err.code == e, "the error's code is the one returned");
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    if (e == MUHARRIR_ERR_NONE) {
+        read = read + 1;
+        expect(says(form, &v, 0, 0, &out), "what was read is written");
+        var again: i64[16];
+        init(form, &again);
+        expect(from_json(form, &again, muharrir_buf_str(&out), 0) == MUHARRIR_ERR_NONE, "what was written is read");
+        expect(says(form, &again, out.ptr, out.len, 0), "... and is the same");
+        drop(form, &again);
+    } else {
+        if (e == MUHARRIR_ERR_OUT_OF_MEMORY) { short_of = short_of + 1; }
+        expect(e == MUHARRIR_ERR_JSON || (e == MUHARRIR_ERR_OUT_OF_MEMORY && starved == 1), "a refusal is of the JSON");
+        expect(says(form, &v, was, strlen(was), 0), "a refusal leaves the value");
+        expect(muharrir_error_display(&err, &out) == MUHARRIR_ERR_NONE && out.len > 0, "a refusal says why");
+    }
+    muharrir_buf_drop(&out);
+    muharrir_error_drop(&err);
+    drop(form, &v);
+    return expect(fl_live_count() == live, "no block is left");
+}
+
+fn main(): i64 {
+    alloc_init();
+    fl_poison_enable();                           # fl_live_count counts only then
+    var buf[ROOM];
+    var i = 0;
+    while (i < ROUNDS) {
+        var form = i % FORMS;
+        var n = input(&buf, ROOM, form);
+        round(form, &buf, n, below(4) == 0);
+        i = i + 1;
+    }
+    println_int(read);
+    println(" were read");
+    println_int(short_of);
+    println(" ran out of memory");
+    if (read < ROUNDS / 10 || short_of < ROUNDS / 50) { println("the inputs are not what they should be"); return 1; }
+    if (bad != 0) { println("promises were broken"); return 1; }
+    return 0;
+}
+var r = main();
+sys_exit_group(r);

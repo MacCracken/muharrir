@@ -1,0 +1,393 @@
+# command.cyr — edits that can be undone: a command, a group of commands, and the stacks of undo and redo (0.24.0's
+# `command`).
+#
+# A command is two words: the address of its own data, and the table of its functions, which stand for Rust's trait. A
+# command fails with a code of its own, any word but 0, and it comes back to the caller as it is; codes above 255 cannot
+# be taken for MUHARRIR_ERR_OUT_OF_MEMORY, the one code the functions here add.
+#
+# This is not the audit trail of src/history.cyr: a program that wants both keeps both.
+
+# What a command does. `apply(data, target)` and `reverse(data, target)` return 0 or an error; `apply` may keep in
+# `data` what `reverse` will need. `describe(data)` gives a C string for the menu. `drop(data)` frees the data, or is 0.
+struct MuharrirCommandOps { apply; reverse; describe; drop; }
+
+struct MuharrirCommand { data; ops: *MuharrirCommandOps; }
+
+# Applies `c` to `target`.
+fn muharrir_command_apply(c: *MuharrirCommand, target): i64 {
+    var ops: *MuharrirCommandOps = c.ops;
+    return fncall2(ops.apply, c.data, target);
+}
+
+# Reverses it.
+fn muharrir_command_reverse(c: *MuharrirCommand, target): i64 {
+    var ops: *MuharrirCommandOps = c.ops;
+    return fncall2(ops.reverse, c.data, target);
+}
+
+# Its text for the menu.
+#must_use
+fn muharrir_command_description(c: *MuharrirCommand): cstring {
+    var ops: *MuharrirCommandOps = c.ops;
+    return fncall1(ops.describe, c.data);
+}
+
+# Frees its data.
+fn muharrir_command_drop(c: *MuharrirCommand): i64 {
+    var ops: *MuharrirCommandOps = c.ops;
+    if (ops.drop != 0) { fncall1(ops.drop, c.data); }
+    c.data = 0;
+    return 0;
+}
+
+# Logs a step of a command by its description.
+fn _muharrir_command_event(c: *MuharrirCommand, what: cstring): i64 {
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::command", what, "desc", str_from(muharrir_command_description(c)), 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+# Frees the `n` commands at `p`.
+fn _muharrir_commands_drop(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        muharrir_command_drop(_muharrir_command_at(p, i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Command `i` of those at `p`.
+#must_use
+fn _muharrir_command_at(p, i): *MuharrirCommand { return p + sizeof(MuharrirCommand) * i; }
+
+# ── a group ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Commands that are done and undone as one: applied in order and reversed in the opposite order. Either is all or
+# nothing: when one of them fails, those already done are taken back as well as they can be, so the target is as it was
+# and the group can be tried again.
+struct MuharrirCompound { description: MuharrirText; commands: MuharrirBuf; }
+
+# The functions of a group, as a command's: a MuharrirCommandOps, filled when a group is made.
+var _muharrir_compound_ops[4];
+
+#must_use
+fn _muharrir_as_ops(p): *MuharrirCommandOps { return p; }
+
+#must_use
+fn _muharrir_compound_table(): *MuharrirCommandOps {
+    var t: *MuharrirCommandOps = _muharrir_as_ops(&_muharrir_compound_ops);
+    t.apply = &_muharrir_compound_apply;
+    t.reverse = &_muharrir_compound_reverse;
+    t.describe = &_muharrir_compound_describe;
+    t.drop = &_muharrir_compound_drop;
+    return t;
+}
+
+# Makes `c` a group of the `n` commands at `commands`, which it takes over: it drops them with itself, or here if memory
+# is refused. The description is copied.
+#must_use
+fn muharrir_compound_init(c: *MuharrirCommand, description: Str, commands, n): i64 {
+    c.data = 0;
+    c.ops = _muharrir_compound_table();
+    var g = _muharrir_as_compound(fl_alloc(sizeof(MuharrirCompound)));
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    if (g != 0) {
+        muharrir_buf_init(_muharrir_compound_buf(g));
+        e = _muharrir_text_set(_muharrir_as_text(g), description)
+        | _muharrir_buf_append(_muharrir_compound_buf(g), commands, n, sizeof(MuharrirCommand));
+    }
+    if (e != MUHARRIR_ERR_NONE) {
+        _muharrir_commands_drop(commands, n);
+        if (g != 0) {
+            _muharrir_text_drop(_muharrir_as_text(g));
+            muharrir_buf_drop(_muharrir_compound_buf(g));
+            fl_free(g);
+        }
+        return e;
+    }
+    c.data = g;
+    return e;
+}
+
+#must_use
+fn _muharrir_as_compound(p): *MuharrirCompound { return p; }
+
+# The commands' buffer inside `g`.
+#must_use
+fn _muharrir_compound_buf(g: *MuharrirCompound): *MuharrirBuf {
+    var p = g;
+    return p + offsetof(MuharrirCompound, commands);
+}
+
+# How many commands the group `c` has. It must be one that muharrir_compound_init made.
+#must_use
+fn muharrir_compound_len(c: *MuharrirCommand): i64 {
+    var g: *MuharrirCompound = _muharrir_as_compound(c.data);
+    if (g == 0) { return 0; }
+    return g.commands.len;
+}
+
+# 1 when the group has no commands.
+#must_use
+fn muharrir_compound_is_empty(c: *MuharrirCommand): i64 { return muharrir_compound_len(c) == 0; }
+
+# Command `i` of the group, 0 ≤ i < the length.
+#must_use
+fn muharrir_compound_at(c: *MuharrirCommand, i): *MuharrirCommand {
+    var g: *MuharrirCompound = _muharrir_as_compound(c.data);
+    return _muharrir_command_at(g.commands.ptr, i);
+}
+
+fn _muharrir_compound_describe(g): cstring { return _muharrir_text_cstr(_muharrir_as_text(g)); }
+
+fn _muharrir_compound_drop(data): i64 {
+    if (data == 0) { return 0; }
+    var g: *MuharrirCompound = _muharrir_as_compound(data);
+    _muharrir_commands_drop(g.commands.ptr, g.commands.len);
+    muharrir_buf_drop(_muharrir_compound_buf(g));
+    _muharrir_text_drop(_muharrir_as_text(data));
+    fl_free(data);
+    return 0;
+}
+
+fn _muharrir_compound_apply(data, target): i64 {
+    var g: *MuharrirCompound = _muharrir_as_compound(data);
+    var n = g.commands.len;
+    var i = 0;
+    while (i < n) {
+        var e = muharrir_command_apply(_muharrir_command_at(g.commands.ptr, i), target);
+        if (e != 0) {
+            _muharrir_compound_failed("compound apply failed, rolling back", i, n);
+            while (i > 0) {
+                i = i - 1;
+                var worse = muharrir_command_reverse(_muharrir_command_at(g.commands.ptr, i), target);
+                if (worse != 0) {
+                    _muharrir_compound_stuck("rollback failed during compound apply", "#rollback_err", worse);
+                }
+            }
+            return e;
+        }
+        i = i + 1;
+    }
+    _muharrir_compound_done(g, "compound applied");
+    return 0;
+}
+
+fn _muharrir_compound_reverse(data, target): i64 {
+    var g: *MuharrirCompound = _muharrir_as_compound(data);
+    var n = g.commands.len;
+    var i = n;
+    while (i > 0) {
+        i = i - 1;
+        var e = muharrir_command_reverse(_muharrir_command_at(g.commands.ptr, i), target);
+        if (e != 0) {
+            _muharrir_compound_failed("compound reverse failed, re-applying", i, n);
+            i = i + 1;
+            while (i < n) {
+                var worse = muharrir_command_apply(_muharrir_command_at(g.commands.ptr, i), target);
+                if (worse != 0) {
+                    _muharrir_compound_stuck("re-apply failed during compound reverse", "#restore_err", worse);
+                }
+                i = i + 1;
+            }
+            return e;
+        }
+    }
+    _muharrir_compound_done(g, "compound reversed");
+    return 0;
+}
+
+fn _muharrir_compound_failed(what: cstring, at, total): i64 {
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_ERROR, "muharrir::command", what, "#failed_at", at, "#total", total, 0, 0);
+    #endif
+    return 0;
+}
+
+fn _muharrir_compound_stuck(what: cstring, key: cstring, code): i64 {
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_ERROR, "muharrir::command", what, key, code, 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+fn _muharrir_compound_done(g: *MuharrirCompound, what: cstring): i64 {
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::command", what, "#count", g.commands.len, "%desc", _muharrir_text_str(g), 0,
+      0);
+    #endif
+    return 0;
+}
+
+# ── the stacks ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# The most commands that can be undone unless a history is told otherwise.
+const _MUHARRIR_UNDO_DEPTH = 256;
+
+# The commands that can be undone and those that can be redone, the next one last in each. The history owns them. A
+# depth is unsigned, so -1 is no limit, and one of 0 keeps nothing.
+struct MuharrirCommandHistory { undo: MuharrirQueue; redo: MuharrirBuf; max_depth; }
+
+# The two stacks inside `h`.
+#must_use
+fn _muharrir_command_undo(h: *MuharrirCommandHistory): *MuharrirQueue { return h; }
+
+#must_use
+fn _muharrir_command_redo(h: *MuharrirCommandHistory): *MuharrirBuf {
+    var p = h;
+    return p + offsetof(MuharrirCommandHistory, redo);
+}
+
+# Makes `h` an empty history that keeps 256 commands to undo.
+fn muharrir_command_history_init(h: *MuharrirCommandHistory): i64 {
+    return muharrir_command_history_init_with(h, _MUHARRIR_UNDO_DEPTH);
+}
+
+# As muharrir_command_history_init, but it keeps `max_depth` commands, an unsigned number.
+fn muharrir_command_history_init_with(h: *MuharrirCommandHistory, max_depth): i64 {
+    h.max_depth = max_depth;
+    _muharrir_queue_init(_muharrir_command_undo(h));
+    return muharrir_buf_init(_muharrir_command_redo(h));
+}
+
+# Frees every command and leaves `h` empty.
+fn muharrir_command_history_drop(h: *MuharrirCommandHistory): i64 {
+    var q: *MuharrirQueue = _muharrir_command_undo(h);
+    _muharrir_commands_drop(_muharrir_queue_at(q, 0, sizeof(MuharrirCommand)), _muharrir_queue_len(q));
+    q.gone = 0;
+    muharrir_buf_drop(_muharrir_queue_buf(q));
+    _muharrir_command_forget(h);
+    return muharrir_buf_drop(_muharrir_command_redo(h));
+}
+
+# Frees the commands that can be redone.
+fn _muharrir_command_forget(h: *MuharrirCommandHistory): i64 {
+    var b: *MuharrirBuf = _muharrir_command_redo(h);
+    _muharrir_commands_drop(b.ptr, b.len);
+    b.len = 0;
+    return 0;
+}
+
+# 1 when there is a command to undo.
+#must_use
+fn muharrir_command_history_can_undo(h: *MuharrirCommandHistory): i64 {
+    return muharrir_command_history_undo_count(h) > 0;
+}
+
+# 1 when there is a command to redo.
+#must_use
+fn muharrir_command_history_can_redo(h: *MuharrirCommandHistory): i64 { return h.redo.len > 0; }
+
+# How many commands can be undone.
+#must_use
+fn muharrir_command_history_undo_count(h: *MuharrirCommandHistory): i64 {
+    return _muharrir_queue_len(_muharrir_command_undo(h));
+}
+
+# How many commands can be redone.
+#must_use
+fn muharrir_command_history_redo_count(h: *MuharrirCommandHistory): i64 { return h.redo.len; }
+
+# How many commands `h` keeps to undo, unsigned.
+#must_use
+fn muharrir_command_history_max_depth(h: *MuharrirCommandHistory): i64 { return h.max_depth; }
+
+# Forgets every command.
+fn muharrir_command_history_clear(h: *MuharrirCommandHistory): i64 {
+    muharrir_command_history_drop(h);
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::command", "command history cleared", 0, 0, 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+# Room for one more command to undo, so that nothing can fail once a command has been applied.
+#must_use
+fn _muharrir_command_room(h: *MuharrirCommandHistory): i64 {
+    if (h.max_depth == 0) { return MUHARRIR_ERR_NONE; }
+    return _muharrir_buf_reserve(_muharrir_queue_buf(_muharrir_command_undo(h)), h.undo.b.len + 1,
+      sizeof(MuharrirCommand));
+}
+
+# Puts `c`, which has been applied, on the undo stack, where there is room, and starts a new branch.
+fn _muharrir_command_record(h: *MuharrirCommandHistory, c: *MuharrirCommand): i64 {
+    _muharrir_command_forget(h);
+    if (h.max_depth == 0) { return muharrir_command_drop(c); }
+    var q: *MuharrirQueue = _muharrir_command_undo(h);
+    var e = _muharrir_buf_append(_muharrir_queue_buf(q), c, 1, sizeof(MuharrirCommand));
+    if (_muharrir_below(h.max_depth, _muharrir_queue_len(q)) == 1) {
+        muharrir_command_drop(_muharrir_command_at(_muharrir_queue_at(q, 0, sizeof(MuharrirCommand)), 0));
+        _muharrir_queue_shift(q, sizeof(MuharrirCommand));
+    }
+    return e;
+}
+
+# Takes over `c`, which the caller has applied already. What could be redone is forgotten, and the oldest command leaves
+# when the depth is reached. If memory is refused it returns MUHARRIR_ERR_OUT_OF_MEMORY, `h` as it was and `c` dropped.
+#must_use
+fn muharrir_command_history_push(h: *MuharrirCommandHistory, c: *MuharrirCommand): i64 {
+    var e = _muharrir_command_room(h);
+    if (e != MUHARRIR_ERR_NONE) {
+        muharrir_command_drop(c);
+        return e;
+    }
+    _muharrir_command_event(c, "command pushed (no apply)");
+    return _muharrir_command_record(h, c);
+}
+
+# Applies `c` to `target` and takes it over as muharrir_command_history_push does. When it fails, its error is returned,
+# `h` is as it was and `c` is dropped. Memory is asked for before anything is applied.
+#must_use
+fn muharrir_command_history_execute(h: *MuharrirCommandHistory, c: *MuharrirCommand, target): i64 {
+    var e = _muharrir_command_room(h);
+    if (e == MUHARRIR_ERR_NONE) { e = muharrir_command_apply(c, target); }
+    if (e != 0) {
+        muharrir_command_drop(c);
+        return e;
+    }
+    _muharrir_command_event(c, "command executed");
+    return _muharrir_command_record(h, c);
+}
+
+# Reverses the last command. `done`, which may be 0, gets 1, or 0 when there is none. When the command fails, its error
+# is returned and it stays where it was.
+#must_use
+fn muharrir_command_history_undo(h: *MuharrirCommandHistory, target, done): i64 {
+    if (done != 0) { store64(done, 0); }
+    var q: *MuharrirQueue = _muharrir_command_undo(h);
+    var n = _muharrir_queue_len(q);
+    if (n == 0) { return MUHARRIR_ERR_NONE; }
+    var to: *MuharrirBuf = _muharrir_command_redo(h);
+    var e = _muharrir_buf_reserve(to, to.len + 1, sizeof(MuharrirCommand));
+    if (e != MUHARRIR_ERR_NONE) { return e; }
+    var c: *MuharrirCommand = _muharrir_command_at(_muharrir_queue_at(q, 0, sizeof(MuharrirCommand)), n - 1);
+    _muharrir_command_event(c, "undoing");
+    e = muharrir_command_reverse(c, target);
+    if (e != 0) { return e; }
+    e = _muharrir_buf_append(to, c, 1, sizeof(MuharrirCommand));
+    var from: *MuharrirBuf = _muharrir_queue_buf(q);
+    from.len = from.len - 1;
+    if (done != 0) { store64(done, 1); }
+    return e;
+}
+
+# Applies the last command that was undone again, in the same way.
+#must_use
+fn muharrir_command_history_redo(h: *MuharrirCommandHistory, target, done): i64 {
+    if (done != 0) { store64(done, 0); }
+    var from: *MuharrirBuf = _muharrir_command_redo(h);
+    if (from.len == 0) { return MUHARRIR_ERR_NONE; }
+    var to: *MuharrirBuf = _muharrir_queue_buf(_muharrir_command_undo(h));
+    var e = _muharrir_buf_reserve(to, to.len + 1, sizeof(MuharrirCommand));
+    if (e != MUHARRIR_ERR_NONE) { return e; }
+    var c: *MuharrirCommand = _muharrir_command_at(from.ptr, from.len - 1);
+    _muharrir_command_event(c, "redoing");
+    e = muharrir_command_apply(c, target);
+    if (e != 0) { return e; }
+    e = _muharrir_buf_append(to, c, 1, sizeof(MuharrirCommand));
+    from.len = from.len - 1;
+    if (done != 0) { store64(done, 1); }
+    return e;
+}

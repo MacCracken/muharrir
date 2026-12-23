@@ -1,0 +1,17 @@
+Hierarchy:
+  Root
+    Child A
+      Grandchild
+    Child B
+
+Inspector:
+  [Transform]
+    position: (1, 2, 3)
+    rotation: (0, 0, 0)
+  [Material]
+    color: red
+
+Expression: 2 * pi + sqrt(9) = 9.2832
+
+
+Muharrir — shared editor primitives for AGNOS

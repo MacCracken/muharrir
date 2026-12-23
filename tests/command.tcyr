@@ -1,0 +1,453 @@
+# command.tcyr — 0.24.0's 30 tests of its commands and their history, and the memory rules of the port.
+#
+# The target is a stack of numbers, a MuharrirBuf of words. A command's data is a block of two words: what it puts
+# there, and a word of its own.
+
+include "tests/core.cyr"
+
+const THRESHOLD = 1001;
+const BUSY = 1002;
+const REVERSE_FAILED = 1003;
+const SECOND_APPLY = 1004;
+
+var alive = 0;                                    # blocks of data still not freed
+
+fn free_data(d): i64 {
+    alive = alive - 1;
+    return fl_free(d);
+}
+
+fn put(target: *MuharrirBuf, n): i64 { return _muharrir_buf_push(target, n); }
+fn pop(target: *MuharrirBuf): i64 {
+    target.len = target.len - 1;
+    return _muharrir_buf_at(target, target.len);
+}
+
+fn push_apply(d, target): i64 { return put(target, load64(d)); }
+fn push_reverse(d, target): i64 {
+    pop(target);
+    return 0;
+}
+fn push_says(d): cstring { return "push"; }
+
+# Takes the last number off, and keeps it for the way back.
+fn take_apply(d, target): i64 {
+    store64(d + 8, pop(target));
+    return 0;
+}
+fn take_reverse(d, target): i64 { return put(target, load64(d + 8)); }
+fn take_says(d): cstring { return "remove last"; }
+
+# Fails when the target has as many numbers as the second word says.
+fn limit_apply(d, target: *MuharrirBuf): i64 {
+    if (target.len >= load64(d + 8)) { return THRESHOLD; }
+    return put(target, load64(d));
+}
+
+# Fails to reverse as many times as the second word says.
+fn busy_reverse(d, target): i64 {
+    if (load64(d + 8) > 0) {
+        store64(d + 8, load64(d + 8) - 1);
+        return BUSY;
+    }
+    pop(target);
+    return 0;
+}
+
+fn stuck_reverse(d, target): i64 { return REVERSE_FAILED; }
+
+# Can be applied once.
+fn once_apply(d, target): i64 {
+    store64(d + 8, load64(d + 8) + 1);
+    if (load64(d + 8) > 1) { return SECOND_APPLY; }
+    return put(target, load64(d));
+}
+
+var push_ops[4];
+var take_ops[4];
+var limit_ops[4];
+var busy_ops[4];
+var stuck_ops[4];
+var once_ops[4];
+
+fn as_ops(p): *MuharrirCommandOps { return p; }
+
+fn ops(at, apply, reverse, describe): i64 {
+    var t: *MuharrirCommandOps = as_ops(at);
+    t.apply = apply;
+    t.reverse = reverse;
+    t.describe = describe;
+    t.drop = &free_data;
+    return 0;
+}
+
+fn set_up(): i64 {
+    ops(&push_ops, &push_apply, &push_reverse, &push_says);
+    ops(&take_ops, &take_apply, &take_reverse, &take_says);
+    ops(&limit_ops, &limit_apply, &push_reverse, &push_says);
+    ops(&busy_ops, &push_apply, &busy_reverse, &push_says);
+    ops(&stuck_ops, &push_apply, &stuck_reverse, &push_says);
+    return ops(&once_ops, &once_apply, &push_reverse, &push_says);
+}
+
+# Makes `c` a command with these functions and words.
+fn make(c: *MuharrirCommand, table, value, own): i64 {
+    var d = fl_alloc(16);
+    alive = alive + 1;
+    store64(d, value);
+    store64(d + 8, own);
+    c.data = d;
+    c.ops = as_ops(table);
+    return 0;
+}
+
+# Checks the target's numbers, with a blank between them.
+fn holds(target: *MuharrirBuf, want: cstring, what): i64 {
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    var i = 0;
+    while (i < target.len) {
+        if (i > 0) { fine(_muharrir_buf_cstr(&out, " "), what); }
+        fine(_muharrir_buf_int(&out, _muharrir_buf_at(target, i)), what);
+        i = i + 1;
+    }
+    says(muharrir_buf_str(&out), want, what);
+    return muharrir_buf_drop(&out);
+}
+
+# Applies a push of n through `h`.
+fn run(h: *MuharrirCommandHistory, n, target): i64 {
+    var c: MuharrirCommand;
+    make(&c, &push_ops, n, 0);
+    return fine(muharrir_command_history_execute(h, &c, target), "execute");
+}
+
+fn undone(h: *MuharrirCommandHistory, target): i64 {
+    var done = 7;
+    fine(muharrir_command_history_undo(h, target, &done), "undo");
+    return done;
+}
+
+fn redone(h: *MuharrirCommandHistory, target): i64 {
+    var done = 7;
+    fine(muharrir_command_history_redo(h, target, &done), "redo");
+    return done;
+}
+
+# Checks how many commands can be undone and redone.
+fn counts(h: *MuharrirCommandHistory, undo, redo, what): i64 {
+    assert_eq(muharrir_command_history_undo_count(h), undo, what);
+    assert_eq(muharrir_command_history_redo_count(h), redo, what);
+    assert_eq(muharrir_command_history_can_undo(h), undo > 0, what);
+    return assert_eq(muharrir_command_history_can_redo(h), redo > 0, what);
+}
+
+fn test_commands(): i64 {
+    var t: MuharrirBuf;
+    var c: MuharrirCommand;
+    muharrir_buf_init(&t);
+    test_group("apply_and_reverse, infallible_commands_compile");
+    make(&c, &push_ops, 42, 0);
+    fine(muharrir_command_apply(&c, &t), "apply");
+    holds(&t, "42", "applied");
+    fine(muharrir_command_reverse(&c, &t), "reverse");
+    holds(&t, "", "reversed");
+    assert_streq(muharrir_command_description(&c), "push", "its description");
+    muharrir_command_drop(&c);
+
+    test_group("lazy_state_capture");
+    put(&t, 10);
+    put(&t, 20);
+    put(&t, 30);
+    make(&c, &take_ops, 0, -1);
+    fine(muharrir_command_apply(&c, &t), "apply");
+    holds(&t, "10 20", "the last is taken");
+    assert_eq(load64(c.data + 8), 30, "and kept");
+    fine(muharrir_command_reverse(&c, &t), "reverse");
+    holds(&t, "10 20 30", "and comes back");
+    muharrir_command_drop(&c);
+    assert_eq(alive, 0, "every command was freed");
+    return muharrir_buf_drop(&t);
+}
+
+# Makes `c` a group of three with these functions; `own` of the second is `second`.
+fn group(c: *MuharrirCommand, table, name: Str, second, others): i64 {
+    var three: MuharrirCommand[3];
+    make(&three, table, 1, others);
+    make(&three + sizeof(MuharrirCommand), table, 2, second);
+    make(&three + 2 * sizeof(MuharrirCommand), table, 3, others);
+    return fine(muharrir_compound_init(c, name, &three, 3), "compound_init");
+}
+
+fn test_compound(): i64 {
+    var t: MuharrirBuf;
+    var c: MuharrirCommand;
+    muharrir_buf_init(&t);
+    test_group("compound_apply_in_order, compound_reverse_in_reverse_order");
+    group(&c, &push_ops, "push three", 0, 0);
+    fine(muharrir_command_apply(&c, &t), "apply");
+    holds(&t, "1 2 3", "in order");
+    fine(muharrir_command_reverse(&c, &t), "reverse");
+    holds(&t, "", "all taken back");
+
+    test_group("compound_accessors, compound_with_dynamic_description");
+    assert_eq(muharrir_compound_len(&c), 3, "three commands");
+    assert_eq(muharrir_compound_is_empty(&c), 0, "not empty");
+    assert_streq(muharrir_command_description(muharrir_compound_at(&c, 1)), "push", "one of them");
+    assert_streq(muharrir_command_description(&c), "push three", "the description, a copy");
+    muharrir_command_drop(&c);
+
+    test_group("compound_partial_failure_rollback");
+    group(&c, &limit_ops, "fail on second", 1, 5);
+    assert_eq(muharrir_command_apply(&c, &t), THRESHOLD, "the second fails");
+    holds(&t, "", "the first was taken back");
+    muharrir_command_drop(&c);
+
+    test_group("compound_empty");
+    put(&t, 1);
+    fine(muharrir_compound_init(&c, "empty", 0, 0), "compound_init");
+    assert_eq(muharrir_compound_is_empty(&c), 1, "empty");
+    fine(muharrir_command_apply(&c, &t), "apply");
+    fine(muharrir_command_reverse(&c, &t), "reverse");
+    holds(&t, "1", "nothing happened");
+    muharrir_command_drop(&c);
+    pop(&t);
+
+    test_group("compound_failed_reverse_restores_target");
+    var h: MuharrirCommandHistory;
+    muharrir_command_history_init(&h);
+    put(&t, 0);
+    group(&c, &busy_ops, "batch", 1, 0);
+    fine(muharrir_command_history_execute(&h, &c, &t), "execute");
+    var done = 7;
+    assert_eq(muharrir_command_history_undo(&h, &t, &done), BUSY, "3 is reversed, then 2 fails");
+    assert_eq(done, 0, "not done");
+    holds(&t, "0 1 2 3", "3 came back");
+    counts(&h, 1, 0, "the group can still be undone");
+    assert_eq(undone(&h, &t), 1, "and is, the next time");
+    holds(&t, "0", "all of it");
+    muharrir_command_history_drop(&h);
+    pop(&t);
+
+    test_group("history_nested_compound, history_compound_through_history");
+    var inner: MuharrirCommand;
+    group(&inner, &push_ops, "inner", 0, 0);
+    fine(muharrir_compound_init(&c, "outer", &inner, 1), "compound_init");
+    fine(muharrir_command_history_execute(&h, &c, &t), "execute");
+    holds(&t, "1 2 3", "a group in a group");
+    assert_eq(undone(&h, &t), 1, "undo");
+    holds(&t, "", "all taken back");
+    assert_eq(redone(&h, &t), 1, "redo");
+    holds(&t, "1 2 3", "and again");
+    muharrir_command_history_drop(&h);
+    assert_eq(alive, 0, "every command was freed");
+    return muharrir_buf_drop(&t);
+}
+
+fn test_history(): i64 {
+    var t: MuharrirBuf;
+    var h: MuharrirCommandHistory;
+    muharrir_buf_init(&t);
+    test_group("history_default, history_undo_empty, history_redo_empty");
+    muharrir_command_history_init(&h);
+    assert_eq(muharrir_command_history_max_depth(&h), 256, "the depth");
+    counts(&h, 0, 0, "empty at first");
+    assert_eq(undone(&h, &t), 0, "nothing to undo");
+    assert_eq(redone(&h, &t), 0, "nothing to redo");
+
+    test_group("history_execute, history_undo, history_redo, history_undo_redo_roundtrip");
+    run(&h, 1, &t);
+    run(&h, 2, &t);
+    run(&h, 3, &t);
+    holds(&t, "1 2 3", "three commands");
+    counts(&h, 3, 0, "to undo");
+    assert_eq(undone(&h, &t), 1, "undo");
+    holds(&t, "1 2", "one undone");
+    counts(&h, 2, 1, "one to redo");
+    assert_eq(undone(&h, &t), 1, "undo");
+    holds(&t, "1", "two undone");
+    assert_eq(redone(&h, &t), 1, "redo");
+    assert_eq(redone(&h, &t), 1, "redo");
+    holds(&t, "1 2 3", "all redone");
+    counts(&h, 3, 0, "nothing left to redo");
+
+    test_group("history_execute_clears_redo, history_clear");
+    undone(&h, &t);
+    undone(&h, &t);
+    run(&h, 4, &t);
+    counts(&h, 2, 0, "a new command clears what could be redone");
+    holds(&t, "1 4", "and is applied");
+    undone(&h, &t);
+    muharrir_command_history_clear(&h);
+    counts(&h, 0, 0, "cleared");
+    assert_eq(alive, 0, "every command was freed");
+    t.len = 0;
+
+    test_group("history_push_without_apply, history_push_clears_redo");
+    put(&t, 10);
+    put(&t, 20);
+    var c: MuharrirCommand;
+    make(&c, &push_ops, 99, 0);
+    fine(muharrir_command_history_push(&h, &c), "push");
+    holds(&t, "10 20", "a push does not apply");
+    counts(&h, 1, 0, "but can be undone");
+    undone(&h, &t);
+    holds(&t, "10", "and then is reversed");
+    counts(&h, 0, 1, "to be redone");
+    make(&c, &push_ops, 2, 0);
+    fine(muharrir_command_history_push(&h, &c), "push");
+    counts(&h, 1, 0, "a push clears what could be redone");
+    muharrir_command_history_drop(&h);
+    assert_eq(alive, 0, "every command was freed");
+    return muharrir_buf_drop(&t);
+}
+
+fn test_depth(): i64 {
+    var t: MuharrirBuf;
+    var h: MuharrirCommandHistory;
+    var c: MuharrirCommand;
+    muharrir_buf_init(&t);
+    test_group("history_max_depth_eviction, history_push_respects_max_depth, history_max_depth_one");
+    var depth = 1;
+    while (depth < 4) {
+        muharrir_command_history_init_with(&h, depth);
+        assert_eq(muharrir_command_history_max_depth(&h), depth, "max_depth");
+        var i = 0;
+        while (i < 5) {
+            run(&h, i, &t);
+            i = i + 1;
+        }
+        counts(&h, depth, 0, "the oldest left");
+        make(&c, &push_ops, 5, 0);
+        fine(muharrir_command_history_push(&h, &c), "push");
+        counts(&h, depth, 0, "a push evicts too");
+        assert_eq(alive, depth, "what left was freed");
+        put(&t, 5);
+        while (undone(&h, &t) == 1) { i = i - 1; }
+        assert_eq(t.len, 6 - depth, "the newest were undone");
+        counts(&h, 0, depth, "and can be redone");
+        while (redone(&h, &t) == 1) { i = i + 1; }
+        holds(&t, "0 1 2 3 4 5", "all of them");
+        muharrir_command_history_drop(&h);
+        t.len = 0;
+        depth = depth + 1;
+    }
+
+    test_group("history_max_depth_zero");
+    muharrir_command_history_init_with(&h, 0);
+    run(&h, 1, &t);
+    holds(&t, "1", "applied");
+    counts(&h, 0, 0, "and forgotten");
+    make(&c, &push_ops, 2, 0);
+    fine(muharrir_command_history_push(&h, &c), "push");
+    counts(&h, 0, 0, "a push too");
+    assert_eq(alive, 0, "both were freed");
+    muharrir_command_history_drop(&h);
+
+    test_group("history_unlimited_depth_does_not_preallocate");
+    muharrir_command_history_init_with(&h, -1);
+    assert_eq(muharrir_command_history_max_depth(&h), -1, "usize::MAX");
+    var i = 0;
+    while (i < 1000) {
+        make(&c, &push_ops, i, 0);
+        fine(muharrir_command_history_push(&h, &c), "push");
+        i = i + 1;
+    }
+    counts(&h, 1000, 0, "all are there");
+    muharrir_command_history_drop(&h);
+    assert_eq(alive, 0, "every command was freed");
+    return muharrir_buf_drop(&t);
+}
+
+fn test_failures(): i64 {
+    var t: MuharrirBuf;
+    var h: MuharrirCommandHistory;
+    var c: MuharrirCommand;
+    muharrir_buf_init(&t);
+    muharrir_command_history_init(&h);
+    test_group("history_failed_undo_preserves_command");
+    make(&c, &stuck_ops, 99, 0);
+    fine(muharrir_command_history_execute(&h, &c, &t), "execute");
+    assert_eq(muharrir_command_history_undo(&h, &t, 0), REVERSE_FAILED, "it cannot be reversed");
+    counts(&h, 1, 0, "and stays where it was");
+    muharrir_command_history_drop(&h);
+    t.len = 0;
+
+    test_group("history_failed_redo_preserves_command");
+    make(&c, &once_ops, 1, 0);
+    fine(muharrir_command_history_execute(&h, &c, &t), "execute");
+    undone(&h, &t);
+    assert_eq(muharrir_command_history_redo(&h, &t, 0), SECOND_APPLY, "it cannot be applied again");
+    counts(&h, 0, 1, "and stays where it was");
+
+    test_group("a failed execute changes nothing and frees the command");
+    make(&c, &limit_ops, 1, 0);
+    assert_eq(muharrir_command_history_execute(&h, &c, &t), THRESHOLD, "it fails");
+    counts(&h, 0, 1, "what could be redone still can");
+    assert_eq(alive, 1, "the command is gone");
+    muharrir_command_history_drop(&h);
+    return muharrir_buf_drop(&t);
+}
+
+fn test_no_memory(): i64 {
+    var t: MuharrirBuf;
+    var h: MuharrirCommandHistory;
+    var c: MuharrirCommand;
+    test_group("without memory, nothing is applied");
+    muharrir_buf_init(&t);
+    muharrir_command_history_init(&h);
+    fine(_muharrir_buf_reserve(&t, 64, 8), "room in the target");
+    make(&c, &push_ops, 1, 0);
+    fl_fail_after(0);
+    var e = muharrir_command_history_execute(&h, &c, &t);
+    fl_fail_after(-1);
+    assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "execute");
+    holds(&t, "", "the target is as it was");
+    counts(&h, 0, 0, "and the history");
+    assert_eq(alive, 0, "the command was freed");
+    make(&c, &push_ops, 1, 0);
+    fl_fail_after(0);
+    e = muharrir_command_history_push(&h, &c);
+    fl_fail_after(-1);
+    assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "push");
+    assert_eq(alive, 0, "the command was freed");
+    run(&h, 1, &t);
+    fl_fail_after(0);
+    e = muharrir_command_history_undo(&h, &t, 0);
+    fl_fail_after(-1);
+    assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "undo");
+    holds(&t, "1", "not undone");
+    counts(&h, 1, 0, "and still to be");
+    muharrir_command_history_drop(&h);
+
+    var refused = 0;
+    e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 10) {
+        var one: MuharrirCommand;
+        make(&one, &push_ops, 1, 0);
+        fl_fail_after(refused);
+        e = muharrir_compound_init(&c, "group", &one, 1);
+        fl_fail_after(-1);
+        if (e != MUHARRIR_ERR_NONE) { assert_eq(alive, 0, "the group's command was freed"); }
+        refused = refused + 1;
+    }
+    fine(e, "compound_init once there is enough");
+    assert_eq(refused, 4, "after three refusals");
+    muharrir_command_drop(&c);
+    assert_eq(alive, 0, "every command was freed");
+    return muharrir_buf_drop(&t);
+}
+
+fn main(): i64 {
+    begin();
+    set_up();
+    test_commands();
+    test_compound();
+    test_history();
+    test_depth();
+    test_failures();
+    test_no_memory();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

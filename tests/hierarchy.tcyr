@@ -1,0 +1,375 @@
+# hierarchy.tcyr — the trees of 0.24.0's `hierarchy`: its 14 tests, each rule for malformed links, and the JSON.
+#
+# The links of a test are a table of pairs, child and parent, that ends with 0, 0.
+
+include "tests/core.cyr"
+
+fn parent_in(links, id, out): i64 {
+    while (load64(links) != 0) {
+        if (load64(links) == id) {
+            store64(out, load64(links + 8));
+            return 1;
+        }
+        links = links + 16;
+    }
+    return 0;
+}
+
+# Each id's parent is the id before it, and 0 is the root.
+fn parent_before(ctx, id, out): i64 {
+    if (id == 0) { return 0; }
+    store64(out, id - 1);
+    return 1;
+}
+
+# The same, but the id in `ctx` is a child of 0.
+fn parent_branch(ctx, id, out): i64 {
+    if (id != ctx) { return parent_before(0, id, out); }
+    store64(out, 0);
+    return 1;
+}
+
+fn no_parent(ctx, id, out): i64 { return 0; }
+
+var name_text[8];
+var name_head[2];
+
+# "N" and the id.
+fn name_of(ctx, id): Str {
+    store8(&name_text, 78);
+    var n = fmt_int_buf(id, &name_text + 1);
+    store64(&name_head, &name_text);
+    store64(&name_head + 8, n + 1);
+    return &name_head;
+}
+
+# Builds `h` from `text`, ids between blanks, and `links`.
+fn build(h: *MuharrirHierarchy, text: cstring, links): i64 {
+    var ids: i64[16];
+    var n = 0;
+    var i = 0;
+    while (load8(text + i) != 0) {
+        var id = 0;
+        while (load8(text + i) > 32) {
+            id = 10 * id + load8(text + i) - 48;
+            i = i + 1;
+        }
+        if (load8(text + i) == 32) { i = i + 1; }
+        ids[n] = id;
+        n = n + 1;
+    }
+    muharrir_hierarchy_init(h);
+    return fine(muharrir_hierarchy_build(h, &ids, n, &parent_in, &name_of, links), "build");
+}
+
+# Checks the tree as "id:depth" between blanks, and that every branch's end agrees with the depths.
+fn rows(h: *MuharrirHierarchy, want: cstring, what): i64 {
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    var i = 0;
+    while (i < muharrir_hierarchy_len(h)) {
+        var n: *MuharrirNode = muharrir_hierarchy_at(h, i);
+        if (i > 0) { fine(_muharrir_buf_cstr(&out, " "), what); }
+        fine(_muharrir_buf_int(&out, muharrir_node_id(n)) | _muharrir_buf_cstr(&out, ":")
+          | _muharrir_buf_int(&out, muharrir_node_depth(n)), what);
+        i = i + 1;
+    }
+    says(muharrir_buf_str(&out), want, what);
+    muharrir_buf_drop(&out);
+    return assert(ends_right(h), what);
+}
+
+# 1 when each node's branch ends at the next node that is no deeper than it, inside its parent's, one level above.
+fn ends_right(h: *MuharrirHierarchy): i64 {
+    var i = 0;
+    while (i < muharrir_hierarchy_len(h)) {
+        var n: *MuharrirNode = muharrir_hierarchy_at(h, i);
+        if (n.end <= i || n.end > muharrir_hierarchy_len(h)) { return 0; }
+        if (n.parent < 0 && n.depth != 0) { return 0; }
+        if (n.parent >= i) { return 0; }
+        if (n.parent >= 0) {
+            var p: *MuharrirNode = muharrir_hierarchy_at(h, n.parent);
+            if (p.depth != n.depth - 1 || p.end < n.end) { return 0; }
+        }
+        if (i + 1 < n.end) {
+            var c: *MuharrirNode = muharrir_hierarchy_at(h, i + 1);
+            if (c.depth <= n.depth) { return 0; }
+        }
+        if (n.end < muharrir_hierarchy_len(h)) {
+            var m: *MuharrirNode = muharrir_hierarchy_at(h, n.end);
+            if (m.depth > n.depth) { return 0; }
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+var SIMPLE: i64[8] = { 2, 1, 3, 1, 4, 2, 0, 0 };
+var NONE: i64[2] = { 0, 0 };
+var ORPHAN: i64[4] = { 10, 99, 0, 0 };
+var SELF: i64[4] = { 1, 1, 0, 0 };
+var MUTUAL: i64[6] = { 1, 2, 2, 1, 0, 0 };
+var CYCLE: i64[10] = { 5, 4, 4, 2, 2, 3, 3, 4, 0, 0 };
+
+fn test_trees(): i64 {
+    var h: MuharrirHierarchy;
+    test_group("build_simple_tree, flatten_depth_first");
+    build(&h, "1 2 3 4", &SIMPLE);
+    rows(&h, "1:0 2:1 4:2 3:1", "depth first");
+    assert_eq(muharrir_hierarchy_children(&h, -1), 1, "one root");
+    assert_eq(muharrir_hierarchy_children(&h, 0), 2, "with two children");
+    says(muharrir_node_name(muharrir_hierarchy_at(&h, 2)), "N4", "the grandchild's name");
+    assert_eq(muharrir_hierarchy_first(&h, 0), 1, "the first child");
+    assert_eq(muharrir_hierarchy_next(&h, 1), 3, "the second");
+    assert_eq(muharrir_hierarchy_next(&h, 3), -1, "and no third");
+    assert_eq(muharrir_hierarchy_first(&h, 3), -1, "which has none itself");
+    assert_eq(muharrir_hierarchy_next(&h, 2), -1, "the grandchild has no sibling");
+    assert_eq(muharrir_hierarchy_parent(&h, 2), 1, "but a parent");
+    assert_eq(muharrir_hierarchy_parent(&h, 0), -1, "which the root has not");
+    muharrir_hierarchy_drop(&h);
+
+    test_group("flatten_empty, flat_list_no_parents");
+    build(&h, "", &NONE);
+    rows(&h, "", "no ids, no nodes");
+    assert_eq(muharrir_hierarchy_first(&h, -1), -1, "no root");
+    muharrir_hierarchy_drop(&h);
+    build(&h, "3 1 2", &NONE);
+    rows(&h, "3:0 1:0 2:0", "three roots in the order of the ids");
+    assert_eq(muharrir_hierarchy_children(&h, -1), 3, "three roots");
+    muharrir_hierarchy_drop(&h);
+
+    test_group("orphan_treated_as_root, self_parent_treated_as_root");
+    build(&h, "1 10", &ORPHAN);
+    rows(&h, "1:0 10:0", "a parent that is not there");
+    muharrir_hierarchy_drop(&h);
+    build(&h, "1 2", &SELF);
+    rows(&h, "1:0 2:0", "a parent that is the child");
+    muharrir_hierarchy_drop(&h);
+
+    test_group("mutual_cycle_is_broken_at_first_member");
+    build(&h, "1 2", &MUTUAL);
+    rows(&h, "1:0 2:1", "1 comes first");
+    muharrir_hierarchy_drop(&h);
+    build(&h, "2 1", &MUTUAL);
+    rows(&h, "2:0 1:1", "2 comes first");
+    muharrir_hierarchy_drop(&h);
+
+    test_group("cycle_with_branches_keeps_every_node");
+    # 5 → 4 → 2 → 3 → 4: the cycle is 2, 3, 4, and 5 hangs off it. 5 comes first but stays a child of 4.
+    build(&h, "5 2 3 4 9", &CYCLE);
+    rows(&h, "2:0 4:1 5:2 3:2 9:0", "the cycle is broken at 2");
+    muharrir_hierarchy_drop(&h);
+
+    test_group("deep_nesting");
+    var ids: i64[5];
+    var i = 0;
+    while (i < 5) {
+        ids[i] = i;
+        i = i + 1;
+    }
+    muharrir_hierarchy_init(&h);
+    fine(muharrir_hierarchy_build(&h, &ids, 5, &parent_before, &name_of, 0), "build");
+    rows(&h, "0:0 1:1 2:2 3:3 4:4", "a chain");
+    fine(muharrir_hierarchy_build(&h, &ids, 2, &no_parent, &name_of, 0), "build over it");
+    rows(&h, "0:0 1:0", "the new tree is there alone");
+    return muharrir_hierarchy_drop(&h);
+}
+
+fn test_large(): i64 {
+    var h: MuharrirHierarchy;
+    muharrir_hierarchy_init(&h);
+    test_group("duplicate_ids_do_not_multiply_subtrees");
+    var twice: i64[128];
+    var i = 0;
+    while (i < 128) {
+        twice[i] = i / 2;
+        i = i + 1;
+    }
+    fine(muharrir_hierarchy_build(&h, &twice, 128, &parent_before, &name_of, 0), "build");
+    assert_eq(muharrir_hierarchy_len(&h), 64, "each id once");
+    assert(ends_right(&h), "a tree");
+
+    test_group("over_deep_chain_keeps_every_node_in_order");
+    var count = 200000;
+    var ids = fl_alloc(8 * count);
+    i = 0;
+    while (i < count) {
+        store64(ids + 8 * i, i);
+        i = i + 1;
+    }
+    fine(muharrir_hierarchy_build(&h, ids, count, &parent_before, &name_of, 0), "build");
+    assert_eq(muharrir_hierarchy_len(&h), count, "every node");
+    var right = 0;
+    i = 0;
+    while (i < muharrir_hierarchy_len(&h)) {
+        var n: *MuharrirNode = muharrir_hierarchy_at(&h, i);
+        var depth = i;
+        if (depth > MUHARRIR_MAX_DEPTH - 1) { depth = MUHARRIR_MAX_DEPTH - 1; }
+        if (n.id == i && n.depth == depth) { right = right + 1; }
+        i = i + 1;
+    }
+    assert_eq(right, count, "in order, the deep ones on the last level");
+    assert(ends_right(&h), "a tree");
+
+    test_group("clamped_level_resumes_at_the_right_depth");
+    # A chain two levels too deep, then a branch under the root.
+    var last = MUHARRIR_MAX_DEPTH + 1;
+    fine(muharrir_hierarchy_build(&h, ids, last + 2, &parent_branch, &name_of, last + 1), "build");
+    assert_eq(muharrir_hierarchy_len(&h), last + 2, "every node");
+    var a: *MuharrirNode = muharrir_hierarchy_at(&h, last);
+    assert_eq(a.id, last, "the end of the chain");
+    assert_eq(a.depth, MUHARRIR_MAX_DEPTH - 1, "on the last level");
+    var b: *MuharrirNode = muharrir_hierarchy_at(&h, last + 1);
+    assert_eq(b.id, last + 1, "the branch");
+    assert_eq(b.depth, 1, "under the root");
+    assert_eq(muharrir_hierarchy_children(&h, -1), 1, "one root");
+    assert_eq(muharrir_hierarchy_children(&h, 0), 2, "with two children");
+    assert(ends_right(&h), "a tree");
+
+    test_group("ids are unsigned words, looked up right on both sides of 2^63");
+    store64(ids, -1);
+    store64(ids + 8, 0);
+    store64(ids + 16, 0x8000000000000000);
+    store64(ids + 24, 5);
+    fine(muharrir_hierarchy_build(&h, ids, 4, &parent_before, &name_of, 0), "build");
+    assert_eq(muharrir_hierarchy_len(&h), 4, "four roots");
+    assert_eq(muharrir_hierarchy_children(&h, -1), 4, "none is another's parent");
+    fl_free(ids);
+    return muharrir_hierarchy_drop(&h);
+}
+
+fn test_json(): i64 {
+    var h: MuharrirHierarchy;
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    test_group("the tree in JSON, as serde writes and reads it");
+    build(&h, "1 2 3 4", &SIMPLE);
+    fine(muharrir_hierarchy_to_json(&h, &out), "to_json");
+    var text: cstring = "[{\"id\":1,\"name\":\"N1\",\"children\":["
+        + "{\"id\":2,\"name\":\"N2\",\"children\":[{\"id\":4,\"name\":\"N4\",\"children\":[],"
+        + "\"depth\":2}],\"depth\":1},"
+        + "{\"id\":3,\"name\":\"N3\",\"children\":[],\"depth\":1}],\"depth\":0}]";
+    wrote(&out, text, "the tree");
+    var g: MuharrirHierarchy;
+    muharrir_hierarchy_init(&g);
+    fine(muharrir_hierarchy_from_json(&g, str_from(text), 0), "from_json");
+    rows(&g, "1:0 2:1 4:2 3:1", "read back");
+    says(muharrir_node_name(muharrir_hierarchy_at(&g, 2)), "N4", "with its names");
+    fine(muharrir_hierarchy_to_json(&g, &out), "to_json");
+    wrote(&out, text, "and written again");
+
+    test_group("flat_entry_serde_roundtrip");
+    fine(muharrir_hierarchy_flat_to_json(&h, &out), "flat_to_json");
+    wrote(&out, "[{\"depth\":0,\"id\":1,\"name\":\"N1\"},{\"depth\":1,\"id\":2,\"name\":\"N2\"},"
+      + "{\"depth\":2,\"id\":4,\"name\":\"N4\"},{\"depth\":1,\"id\":3,\"name\":\"N3\"}]", "the flat list");
+
+    test_group("JSON that is not a tree");
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    muharrir_hierarchy_from_json(&g, "[{\"id\":1,\"name\":\"a\",\"children\":[{\"id\":2}],\"depth\":0}]", &err);
+    fails(&err, MUHARRIR_ERR_JSON, "json error: name: missing", "a child without a name");
+    muharrir_hierarchy_from_json(&g, "[{\"id\":-1,\"name\":\"a\",\"children\":[],\"depth\":0}]", &err);
+    fails(&err, MUHARRIR_ERR_JSON, "json error: id: expected an unsigned integer", "an id below 0");
+    muharrir_hierarchy_from_json(&g, "[{\"id\":1,\"name\":\"a\",\"children\":3,\"depth\":0}]", &err);
+    fails(&err, MUHARRIR_ERR_JSON, "json error: children: expected an array", "children that are a number");
+    rows(&g, "1:0 2:1 4:2 3:1", "the tree is as it was");
+    muharrir_hierarchy_drop(&g);
+    muharrir_hierarchy_drop(&h);
+    return muharrir_buf_drop(&out);
+}
+
+# A program's own tree cannot be deeper than its JSON: 128 levels of brackets, two for each level of the tree, which is
+# serde_json's limit too.
+fn test_deep(): i64 {
+    test_group("the deepest tree that JSON can hold");
+    var text: MuharrirBuf;
+    muharrir_buf_init(&text);
+    var e = _muharrir_buf_cstr(&text, "[");
+    var i = 0;
+    while (i < 63) {
+        e = e | _muharrir_buf_cstr(&text, "{\"id\":0,\"name\":\"\",\"depth\":0,\"children\":[");
+        i = i + 1;
+    }
+    while (i > 0) {
+        e = e | _muharrir_buf_cstr(&text, "]}");
+        i = i - 1;
+    }
+    fine(e | _muharrir_buf_cstr(&text, "]"), "the text");
+    var h: MuharrirHierarchy;
+    muharrir_hierarchy_init(&h);
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    fine(muharrir_hierarchy_from_json(&h, muharrir_buf_str(&text), &err), "from_json");
+    if (err.code != 0) { fails(&err, 0, "", "why"); }
+    assert_eq(muharrir_hierarchy_len(&h), 63, "every node");
+    assert_eq(muharrir_hierarchy_first(&h, 61), 62, "the last is the child of the one before");
+    muharrir_buf_drop(&text);
+    return muharrir_hierarchy_drop(&h);
+}
+
+fn test_by_hand(): i64 {
+    test_group("flatten_handles_hand_built_trees_of_any_depth");
+    var h: MuharrirHierarchy;
+    muharrir_hierarchy_init(&h);
+    var i = 0;
+    while (i < 2 * MUHARRIR_MAX_DEPTH) {
+        fine(muharrir_hierarchy_push(&h, i - 1, i, ""), "push");
+        i = i + 1;
+    }
+    assert_eq(muharrir_hierarchy_len(&h), 2 * MUHARRIR_MAX_DEPTH, "every node");
+    var last: *MuharrirNode = muharrir_hierarchy_at(&h, i - 1);
+    assert_eq(last.depth, 2 * MUHARRIR_MAX_DEPTH - 1, "as deep as it was put");
+    assert(ends_right(&h), "a tree");
+    muharrir_hierarchy_drop(&h);
+
+    test_group("a tree by hand, with siblings");
+    fine(muharrir_hierarchy_push(&h, -1, 1, "a"), "a root");
+    fine(muharrir_hierarchy_push(&h, 0, 2, "b"), "its child");
+    fine(muharrir_hierarchy_push(&h, 1, 3, "c"), "and that one's");
+    fine(muharrir_hierarchy_push(&h, 0, 4, "d"), "the root's second child");
+    fine(muharrir_hierarchy_push(&h, 1, 5, "e"), "the first child is closed");
+    fine(muharrir_hierarchy_push(&h, -1, 6, "f"), "a second root");
+    fine(muharrir_hierarchy_push(&h, 1, 7, "g"), "the first one is closed");
+    fine(muharrir_hierarchy_push(&h, 99, 8, "h"), "a place past the end is the last node's");
+    rows(&h, "1:0 2:1 3:2 4:1 5:1 6:0 7:0 8:1", "the tree");
+    assert_eq(muharrir_hierarchy_children(&h, -1), 3, "three roots");
+    assert_eq(muharrir_hierarchy_children(&h, 0), 3, "three children");
+    return muharrir_hierarchy_drop(&h);
+}
+
+fn test_no_memory(): i64 {
+    test_group("without memory");
+    var h: MuharrirHierarchy;
+    build(&h, "1 2", &MUTUAL);
+    var ids: i64[4];
+    ids[0] = 1;
+    ids[1] = 2;
+    ids[2] = 3;
+    ids[3] = 4;
+    var refused = 0;
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && refused < 50) {
+        assert_eq(muharrir_hierarchy_len(&h), 2, "the old tree is there");
+        fl_fail_after(refused);
+        e = muharrir_hierarchy_build(&h, &ids, 4, &parent_in, &name_of, &SIMPLE);
+        fl_fail_after(-1);
+        refused = refused + 1;
+    }
+    fine(e, "build once there is enough");
+    assert_gt(refused, 5, "after several refusals");
+    rows(&h, "1:0 2:1 4:2 3:1", "the new tree");
+    return muharrir_hierarchy_drop(&h);
+}
+
+fn main(): i64 {
+    begin();
+    test_trees();
+    test_large();
+    test_json();
+    test_deep();
+    test_by_hand();
+    test_no_memory();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

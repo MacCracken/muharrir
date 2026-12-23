@@ -1,0 +1,156 @@
+# inspector.cyr — the properties of the selected object, for an editor's panel (0.24.0's `inspector`).
+
+# A property: its category, such as "Transform", its name within it, such as "position", and its value as text. It
+# owns all three.
+struct MuharrirProperty { category: MuharrirText; name: MuharrirText; value: MuharrirText; }
+
+# The properties of an object, in the order they were gathered.
+struct MuharrirPropertySheet { properties: MuharrirBuf; }
+
+# The properties' buffer inside `s`.
+#must_use
+fn _muharrir_sheet_buf(s: *MuharrirPropertySheet): *MuharrirBuf { return s; }
+
+# Makes `s` an empty sheet. It allocates nothing.
+fn muharrir_sheet_init(s: *MuharrirPropertySheet): i64 { return muharrir_buf_init(_muharrir_sheet_buf(s)); }
+
+# Frees every property and leaves `s` empty.
+fn muharrir_sheet_drop(s: *MuharrirPropertySheet): i64 {
+    var i = 0;
+    while (i < 3 * s.properties.len) {
+        _muharrir_text_drop(_muharrir_as_text(s.properties.ptr + sizeof(MuharrirText) * i));
+        i = i + 1;
+    }
+    return muharrir_buf_drop(_muharrir_sheet_buf(s));
+}
+
+# Makes room for `n` properties in all.
+#must_use
+fn muharrir_sheet_reserve(s: *MuharrirPropertySheet, n): i64 {
+    return _muharrir_buf_reserve(_muharrir_sheet_buf(s), n, sizeof(MuharrirProperty));
+}
+
+# Adds a property; the texts are copied. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `s` as it was, if memory is refused.
+#must_use
+fn muharrir_sheet_push(s: *MuharrirPropertySheet, category: Str, name: Str, value: Str): i64 {
+    var a: MuharrirText;
+    var b: MuharrirText;
+    var c: MuharrirText;
+    var e = muharrir_sheet_reserve(s, s.properties.len + 1) | _muharrir_text_set(&a, category)
+    | _muharrir_text_set(&b, name) | _muharrir_text_set(&c, value);
+    if (e != MUHARRIR_ERR_NONE) {
+        _muharrir_text_drop(&a);
+        _muharrir_text_drop(&b);
+        _muharrir_text_drop(&c);
+        return e;
+    }
+    var at = muharrir_sheet_at(s, s.properties.len);
+    memcpy(at, &a, sizeof(MuharrirText));
+    memcpy(at + sizeof(MuharrirText), &b, sizeof(MuharrirText));
+    memcpy(at + 2 * sizeof(MuharrirText), &c, sizeof(MuharrirText));
+    var p: *MuharrirBuf = _muharrir_sheet_buf(s);
+    p.len = p.len + 1;
+    return e;
+}
+
+# How many properties the sheet has.
+#must_use
+fn muharrir_sheet_len(s: *MuharrirPropertySheet): i64 { return s.properties.len; }
+
+# 1 when it has none.
+#must_use
+fn muharrir_sheet_is_empty(s: *MuharrirPropertySheet): i64 { return s.properties.len == 0; }
+
+# The address of property `i`, 0 ≤ i < the length, for the three functions below. It lasts until a property is added.
+#must_use
+fn muharrir_sheet_at(s: *MuharrirPropertySheet, i): i64 { return s.properties.ptr + sizeof(MuharrirProperty) * i; }
+
+# The three texts of the property at `p`. They last as long as the sheet.
+#must_use
+fn muharrir_property_category(p): Str { return _muharrir_text_str(p); }
+
+# The name of the property at `p`.
+#must_use
+fn muharrir_property_name(p): Str { return _muharrir_text_str(p + offsetof(MuharrirProperty, name)); }
+
+# The value of the property at `p`, as text.
+#must_use
+fn muharrir_property_value(p): Str { return _muharrir_text_str(p + offsetof(MuharrirProperty, value)); }
+
+# Fills `out`, a buffer of words, with the addresses of the properties of `category`, in order.
+#must_use
+fn muharrir_sheet_by_category(s: *MuharrirPropertySheet, category: Str, out: *MuharrirBuf): i64 {
+    out.len = 0;
+    var i = 0;
+    while (i < s.properties.len) {
+        var p = muharrir_sheet_at(s, i);
+        if (_muharrir_str_cmp(muharrir_property_category(p), category) == 0) {
+            var e = _muharrir_buf_push(out, p);
+            if (e != MUHARRIR_ERR_NONE) { return e; }
+        }
+        i = i + 1;
+    }
+    return MUHARRIR_ERR_NONE;
+}
+
+# Fills `out`, a buffer of words, with the categories, each a `Str`, in the order of their first properties.
+#must_use
+fn muharrir_sheet_categories(s: *MuharrirPropertySheet, out: *MuharrirBuf): i64 {
+    out.len = 0;
+    var n = s.properties.len;
+    var e = _muharrir_buf_reserve(out, 2 * n, 8);
+    if (e != MUHARRIR_ERR_NONE || n == 0) { return e; }
+    var p = out.ptr;
+    var i = 0;
+    while (i < n) {
+        store64(p + 8 * i, muharrir_sheet_at(s, i));
+        i = i + 1;
+    }
+    # In the order of categories, and of addresses within one, the first of each category stays; and then those are put
+    # back in the order of addresses, which is the sheet's.
+    _muharrir_sort(p, p + 8 * n, n, &_muharrir_sheet_by_name);
+    var kept = 1;
+    i = 1;
+    while (i < n) {
+        if (_muharrir_sheet_by_name(load64(p + 8 * kept - 8), load64(p + 8 * i)) != 0) {
+            store64(p + 8 * kept, load64(p + 8 * i));
+            kept = kept + 1;
+        }
+        i = i + 1;
+    }
+    _muharrir_sort(p, p + 8 * n, kept, &_muharrir_word_cmp);
+    out.len = kept;                               # a property's address is its category's
+    return e;
+}
+
+# How the categories of the properties at a and b compare.
+fn _muharrir_sheet_by_name(a, b): i64 {
+    return _muharrir_str_cmp(muharrir_property_category(a), muharrir_property_category(b));
+}
+
+fn _muharrir_word_cmp(a, b): i64 { return a - b; }
+
+# Appends the property at `p` as `{"category":…,"name":…,"value":…}`.
+#must_use
+fn muharrir_property_to_json(p, out: *MuharrirBuf): i64 {
+    var before = out.len;
+    var e = _muharrir_buf_cstr(out, "{\"category\":") | _muharrir_json_put_str(out, muharrir_property_category(p))
+    | _muharrir_buf_cstr(out, ",\"name\":") | _muharrir_json_put_str(out, muharrir_property_name(p))
+    | _muharrir_buf_cstr(out, ",\"value\":") | _muharrir_json_put_str(out, muharrir_property_value(p))
+    | _muharrir_buf_cstr(out, "}");
+    return _muharrir_json_wrote(out, before, e);
+}
+
+# Appends the sheet as `{"properties":[…]}`. As muharrir_property_to_json, it leaves `out` as it was if memory is
+# refused.
+#must_use
+fn muharrir_sheet_to_json(s: *MuharrirPropertySheet, out: *MuharrirBuf): i64 {
+    var before = out.len;
+    var e = _muharrir_buf_cstr(out, "{\"properties\":[");
+    var i = 0;
+    while (i < s.properties.len) {
+        e = e | _muharrir_json_put_comma(out) | muharrir_property_to_json(muharrir_sheet_at(s, i), out);
+        i = i + 1;
+    }
+    return _muharrir_json_wrote(out, before, e | _muharrir_buf_cstr(out, "]}"));
+}

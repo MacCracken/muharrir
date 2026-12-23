@@ -1,0 +1,76 @@
+[package]
+name = "muharrir"
+version = "${file:VERSION}"
+description = "Muharrir — shared editor primitives for creative applications: undo/redo, commands, expressions, hierarchy, inspector, preferences"
+license = "GPL-3.0-only"
+repository = "https://github.com/MacCracken/muharrir"
+language = "cyrius"
+cyrius = "6.7.24"
+
+[build]
+entry = "src/main.cyr"
+output = "build/muharrir"
+dce = true
+
+[deps]
+stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "fnptr", "chrono", "bayan", "float_text", "freelist", "sakshi"]
+
+[lib]
+modules = [
+    "src/owned.cyr",
+    "src/error.cyr",
+    "src/logging.cyr",
+    "src/json.cyr",
+    "src/hierarchy.cyr",
+    "src/inspector.cyr",
+    "src/command.cyr",
+    "src/notification.cyr",
+    "src/selection.cyr",
+    "src/dirty.cyr",
+    "src/recent.cyr",
+    "src/prefs.cyr",
+]
+
+# What stands on another library is a bundle of its own, after the core one: dist/muharrir-expr.cyr, on abaco,
+# dist/muharrir-history.cyr, on libro, and dist/muharrir-hw.cyr, on ai-hwaccel. A program that uses one lists that
+# library itself. They do not compile without the core, so `cyrius distlib --all` writes them and exits 1; `--check`
+# passes.
+[lib.expr]
+modules = ["src/expr.cyr"]
+
+[lib.history]
+modules = ["src/history.cyr"]
+
+[lib.hw]
+modules = ["src/hw.cyr"]
+
+# lib/ holds the three libraries, so that the suites need no flag. To move one: its tag here, then
+# `cyrius deps --features expr,history,hw`. After abaco moves, tests/golden/expr-open.txt has to be written again
+# (scripts/oracle/open_rows.py).
+[deps.abaco]
+git = "https://github.com/MacCracken/abaco.git"
+tag = "2.8.0"
+modules = ["dist/abaco.cyr"]
+optional = true
+
+[deps.libro]
+git = "https://github.com/MacCracken/libro.git"
+tag = "2.15.0"
+modules = ["dist/libro.cyr"]
+optional = true
+
+[deps.ai-hwaccel]
+git = "https://github.com/MacCracken/ai-hwaccel.git"
+tag = "2.5.6"
+modules = ["dist/ai-hwaccel.cyr"]
+optional = true
+
+# 0.24.0's features of the same names. Its other eight are the core, of which a build keeps what the program calls.
+[features]
+default = []
+expr = ["abaco"]
+history = ["libro"]
+hw = ["ai-hwaccel"]
+
+[test]
+stdlib = ["assert", "bench"]
