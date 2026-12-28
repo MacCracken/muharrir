@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.24.1] - 2026-12-27
 
 muharrir is a Cyrius library now, for Cyrius 6.7.24. Every feature of the Rust crate 0.24.0 is carried over. Where its results
 and the accurate ones differ, the accurate ones hold.

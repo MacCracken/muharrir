@@ -4,7 +4,7 @@
 
 ## Version
 
-**0.24.0**, and on top of it, unreleased, the port from Rust to Cyrius 6.7.24.
+**0.24.1**, 2026-12-27: the first version in Cyrius (6.7.24). 0.24.0 was the last in Rust.
 
 ## Source
 
