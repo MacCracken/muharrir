@@ -1,0 +1,192 @@
+# clipboard.cyr — the program's own clipboard: bytes and what kind of thing they are, so that a layer is not pasted
+# where a colour belongs. It is not the system's clipboard; a program that offers text there copies it over.
+#
+# Copying can be a command like any other (muharrir_clipboard_command). Grouped with the one that removes the original
+# it is a cut: one step of undo brings back both the original and what the clipboard held before.
+
+# What a clipboard holds, when `held` is 1.
+struct MuharrirClip { kind: MuharrirText; bytes: MuharrirBuf; held; }
+
+# `changes` goes up whenever what it holds is replaced, so that a panel can see whether to draw again.
+struct MuharrirClipboard { now: MuharrirClip; changes; }
+
+# The kind of plain text in UTF-8, "text/plain", as a Str: a literal would take memory each time it is made one.
+var _muharrir_clip_plain[2];
+
+#must_use
+fn _muharrir_clip_text(): Str {
+    store64(&_muharrir_clip_plain, "text/plain");
+    store64(&_muharrir_clip_plain + 8, 10);
+    return &_muharrir_clip_plain;
+}
+
+#must_use
+fn _muharrir_as_clip(p): *MuharrirClip { return p; }
+
+# The bytes' buffer inside `c`.
+#must_use
+fn _muharrir_clip_buf(c: *MuharrirClip): *MuharrirBuf {
+    var p = c;
+    return p + offsetof(MuharrirClip, bytes);
+}
+
+# Makes `c`, which holds nothing yet, a copy of the `n` bytes at `data`, of the kind `kind`.
+#must_use
+fn _muharrir_clip_set(c: *MuharrirClip, kind: Str, data, n): i64 {
+    c.held = 1;
+    var b: *MuharrirBuf = _muharrir_clip_buf(c);
+    muharrir_buf_init(b);
+    var e = _muharrir_text_set(_muharrir_as_text(c), kind);
+    if (e == MUHARRIR_ERR_NONE) { e = _muharrir_buf_append(b, data, n, 1); }
+    if (e != MUHARRIR_ERR_NONE) { _muharrir_clip_drop(c); }
+    return e;
+}
+
+fn _muharrir_clip_drop(c: *MuharrirClip): i64 {
+    c.held = 0;
+    muharrir_buf_drop(_muharrir_clip_buf(c));
+    return _muharrir_text_drop(_muharrir_as_text(c));
+}
+
+# Makes `c` empty. It allocates nothing.
+fn muharrir_clipboard_init(c: *MuharrirClipboard): i64 {
+    memset(c, 0, sizeof(MuharrirClipboard));
+    return 0;
+}
+
+# Frees what `c` holds and leaves it as it was at first.
+fn muharrir_clipboard_drop(c: *MuharrirClipboard): i64 {
+    _muharrir_clip_drop(_muharrir_as_clip(c));
+    c.changes = 0;
+    return 0;
+}
+
+# Puts a copy of the `n` bytes at `data` on the clipboard, in place of what it held. `kind` says what they are, by any
+# name that the program gives them. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `c` as it was, if memory is refused.
+#must_use
+fn muharrir_clipboard_copy(c: *MuharrirClipboard, kind: Str, data, n): i64 {
+    var fresh: MuharrirClip;
+    var e = _muharrir_clip_set(&fresh, kind, data, n);
+    if (e != MUHARRIR_ERR_NONE) { return e; }
+    _muharrir_clipboard_swap(c, &fresh, "copied");
+    _muharrir_clip_drop(&fresh);
+    return e;
+}
+
+# The same with a text, as "text/plain".
+#must_use
+fn muharrir_clipboard_copy_text(c: *MuharrirClipboard, s: Str): i64 {
+    return muharrir_clipboard_copy(c, _muharrir_clip_text(), str_data(s), str_len(s));
+}
+
+# Changes what `c` holds for what is at `other`, and the other way round.
+fn _muharrir_clipboard_swap(c: *MuharrirClipboard, other: *MuharrirClip, what: cstring): i64 {
+    var t: MuharrirClip;
+    memcpy(&t, c, sizeof(MuharrirClip));
+    memcpy(c, other, sizeof(MuharrirClip));
+    memcpy(other, &t, sizeof(MuharrirClip));
+    c.changes = c.changes + 1;
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::clipboard", what, "kind", muharrir_clipboard_kind(c), "#len",
+      muharrir_clipboard_len(c), 0, 0);
+    #endif
+    return 0;
+}
+
+# Empties the clipboard.
+fn muharrir_clipboard_clear(c: *MuharrirClipboard): i64 {
+    if (c.now.held == 0) { return 0; }
+    var none: MuharrirClip;
+    memset(&none, 0, sizeof(MuharrirClip));
+    _muharrir_clipboard_swap(c, &none, "cleared");
+    return _muharrir_clip_drop(&none);
+}
+
+# 1 when it holds nothing. A copy of no bytes is something: it has a kind.
+#must_use
+fn muharrir_clipboard_is_empty(c: *MuharrirClipboard): i64 { return c.now.held == 0; }
+
+# What kind of thing it holds, "" when it is empty. It lasts until the clipboard changes.
+#must_use
+fn muharrir_clipboard_kind(c: *MuharrirClipboard): Str { return _muharrir_text_str(c); }
+
+# 1 when it holds something of this kind: whether a Paste button is to be enabled.
+#must_use
+fn muharrir_clipboard_holds(c: *MuharrirClipboard, kind: Str): i64 {
+    return c.now.held == 1 && _muharrir_str_cmp(muharrir_clipboard_kind(c), kind) == 0;
+}
+
+# How many bytes it holds.
+#must_use
+fn muharrir_clipboard_len(c: *MuharrirClipboard): i64 { return c.now.bytes.len; }
+
+# How often what it holds has changed.
+#must_use
+fn muharrir_clipboard_changes(c: *MuharrirClipboard): i64 { return c.changes; }
+
+# Where the bytes are, muharrir_clipboard_len of them, or 0 when it holds nothing of the kind `kind`. They stay there
+# for the next paste, and last until the clipboard changes.
+#must_use
+fn muharrir_clipboard_paste(c: *MuharrirClipboard, kind: Str): i64 {
+    if (muharrir_clipboard_holds(c, kind) == 0) { return 0; }
+    if (c.now.bytes.len == 0) { return &_muharrir_nothing; }
+    return c.now.bytes.ptr;
+}
+
+# The text it holds, or 0 when it holds none.
+#must_use
+fn muharrir_clipboard_paste_text(c: *MuharrirClipboard): Str {
+    if (muharrir_clipboard_holds(c, _muharrir_clip_text()) == 0) { return 0; }
+    var p = c;
+    return muharrir_buf_str(_muharrir_clip_buf(p));
+}
+
+# ── copying as a command ────────────────────────────────────────────────────────────────────────────────────────────
+
+# The data of such a command: the clipboard, and what it does not hold at the moment, the new content before the command
+# is applied and the old one after it.
+struct MuharrirClipSwap { other: MuharrirClip; clipboard; }
+
+# Its functions: a MuharrirCommandOps, filled when a command is made.
+var _muharrir_clip_ops[4];
+
+# Makes `cmd` the command that puts a copy of the `n` bytes at `data` on the clipboard `c`, as muharrir_clipboard_copy
+# does; reversed it brings back what was there. Neither can fail. The clipboard has to stay where it is as long as the
+# command lives, and the command's target is not used. For a cut, make a group of it and the command that removes the
+# original (muharrir_compound_init). Returns MUHARRIR_ERR_OUT_OF_MEMORY, with no command made, if memory is refused.
+#must_use
+fn muharrir_clipboard_command(cmd: *MuharrirCommand, c: *MuharrirClipboard, kind: Str, data, n): i64 {
+    var t: *MuharrirCommandOps = _muharrir_as_ops(&_muharrir_clip_ops);
+    t.apply = &_muharrir_clip_swap;
+    t.reverse = &_muharrir_clip_swap;
+    t.describe = &_muharrir_clip_describe;
+    t.drop = &_muharrir_clip_forget;
+    cmd.data = 0;
+    cmd.ops = t;
+    var s: *MuharrirClipSwap = _muharrir_as_swap(fl_alloc(sizeof(MuharrirClipSwap)));
+    if (s == 0) { return MUHARRIR_ERR_OUT_OF_MEMORY; }
+    var e = _muharrir_clip_set(_muharrir_as_clip(s), kind, data, n);
+    if (e != MUHARRIR_ERR_NONE) {
+        fl_free(s);
+        return e;
+    }
+    s.clipboard = c;
+    cmd.data = s;
+    return e;
+}
+
+#must_use
+fn _muharrir_as_swap(p): *MuharrirClipSwap { return p; }
+
+fn _muharrir_clip_swap(data, target): i64 {
+    var s: *MuharrirClipSwap = _muharrir_as_swap(data);
+    return _muharrir_clipboard_swap(s.clipboard, _muharrir_as_clip(data), "swapped");
+}
+
+fn _muharrir_clip_describe(data): cstring { return "Copy"; }
+
+fn _muharrir_clip_forget(data): i64 {
+    if (data == 0) { return 0; }
+    _muharrir_clip_drop(_muharrir_as_clip(data));
+    return fl_free(data);
+}

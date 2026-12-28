@@ -1,8 +1,5 @@
-# lines.cyr — the body of the two eval_lines.cyr: evaluates every line of the standard input and writes for each the
+# lines.cyr — the body of eval_lines.cyr: evaluates every line of the standard input and writes for each the
 # result's 16 hex digits, or "!<code> <the error's text>".
-
-# The exact evaluator's code for what it cannot decide, which the library does not have.
-const UNDECIDED = 19;
 
 # All of the standard input, as a buffer of bytes.
 fn read_all(b: *MuharrirBuf): i64 {
@@ -44,11 +41,7 @@ fn main(): i64 {
         } else {
             var says = e;
             e = _muharrir_buf_cstr(&out, "!") | _muharrir_buf_int(&out, says) | _muharrir_buf_cstr(&out, " ");
-            if (says == UNDECIDED) {
-                e = e | _muharrir_buf_cstr(&out, "result cannot be decided exactly");
-            } else {
-                e = e | muharrir_error_display(&err, &out);
-            }
+            e = e | muharrir_error_display(&err, &out);
         }
         e = e | _muharrir_buf_cstr(&out, "\n");
         if (e != 0) { return 1; }

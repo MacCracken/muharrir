@@ -15,10 +15,11 @@ HISTORY="${1:-bench-history.csv}"
 OUT=benchmarks.md
 NOW=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 COMMIT=$(git rev-parse --short HEAD 2> /dev/null || echo unknown)
+# CYRIUS_DCE=0: see EXPR in scripts/gates.sh.
 [ -z "$(git status --porcelain -- src tests cyrius.cyml 2> /dev/null)" ] || COMMIT="$COMMIT+"      # + for changes on top
 BRANCH=$(git branch --show-current 2> /dev/null || echo unknown)
 
-LOG=$(cyrius bench tests 2>&1) || { echo "$LOG"; echo "the benchmarks failed: nothing recorded" >&2; exit 1; }
+LOG=$(CYRIUS_DCE=0 cyrius bench tests 2>&1) || { echo "$LOG"; echo "the benchmarks failed: nothing recorded" >&2; exit 1; }
 echo "$LOG" | grep -E '^  \w+: .* avg \(min=' || { echo "no benchmark in the output: nothing recorded" >&2; exit 1; }
 
 [ -f "$HISTORY" ] || echo "timestamp,commit,branch,benchmark,estimate_ns" > "$HISTORY"

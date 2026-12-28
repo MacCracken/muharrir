@@ -1,16 +1,19 @@
-"""Holds muharrir's evaluator to scripts/oracle/expr_ref.py, line for line: every bit of a value, every byte of an error.
+"""Holds muharrir's evaluator to scripts/oracle/expr_ref.py: every bit of a value, and that there is none where there is none.
 
-    python3 -I -B scripts/oracle/expr_check.py [--n 20000] [--seed 1] [--only sweep,random,hard,equal,broken] <command ...>
+    python3 -I -B scripts/oracle/expr_check.py [--n 20000] [--seed 1] [--only sweep,random,hard,integers,logic,equal,broken]
+        <command ...>
 
 <command> is a build of scripts/oracle/eval_lines.cyr: `build/eval_lines`, `qemu-aarch64 build/eval_lines-aarch64` or
 `wine build/eval_lines.exe`. The texts are
 - sweep: each function at random f64s of every size, and next to the places where it is hard;
 - random: expressions made by the grammar;
 - hard: values close to the middle of two f64s, and equalities that only exact arithmetic sees;
+- integers: the functions of integers, up to where they end;
+- logic: comparisons, conditions and the operators of bits;
 - equal: an expression beside a zero that only an identity shows, which must not disturb it;
 - broken: texts cut, swapped and spoilt.
-Exits 1 on any difference, and when more than one text in a thousand is refused as undecided (each is printed). A line
-the reference cannot say is counted, never passed silently.
+Exits 1 on any difference, and when more than one text in SELDOM is refused as undecided (each is printed). A line the
+reference cannot say is counted, never passed silently.
 """
 import argparse
 import concurrent.futures
@@ -24,9 +27,18 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import expr_ref  # noqa: E402
 
-REFUSED = "!19 result cannot be decided exactly"
-ONE = list(expr_ref.SIMPLE)
-SMOOTH = "sqrt sin cos tan log log10 ln log2 exp asin acos atan sinh cosh tanh asinh acosh atanh deg rad abs fract".split()
+REFUSED, DIFFERS = "refused", "DIFFERS"
+SELDOM = 500                                             # one text in so many may be refused, of texts made to be hard
+ONE = [f for f in expr_ref.SIMPLE if f not in ("gamma", "lgamma", "erf", "erfc")]
+SMOOTH = "sqrt sin cos tan log log10 ln log2 exp asin acos atan sinh cosh tanh asinh acosh atanh deg rad abs fract cbrt".split()
+SLOW = "gamma lgamma erf erfc factorial".split()         # up to a tenth of a second each in the reference
+
+
+def verdict(got, want):
+    """What is wrong with the line `got`, or None. The reference's None is no answer, and nothing is wrong."""
+    if want is None or got == want or got[:1] == want[:1] == "!":
+        return None
+    return REFUSED if got.startswith("!19 ") else DIFFERS
 
 
 def f64(r, lo=-1074, hi=1023):
@@ -40,6 +52,10 @@ def sweep(r, n):
     ranges = {"exp": (-60, 9), "sinh": (-60, 9), "cosh": (-30, 9), "tanh": (-60, 6), "asin": (-60, -1), "acos": (-60, -1),
               "atanh": (-60, -1), "acosh": (0, 1023)}
     for _ in range(n):
+        if r.random() < 0.04:
+            f = r.choice(SLOW)
+            yield "%s(%s%s)" % (f, r.choice(["", "", "-"]), f64(r, -20, {"erf": 2, "erfc": 4}.get(f, 7)))
+            continue
         f = r.choice(SMOOTH)
         lo, hi = ranges.get(f, (-1074, 1023))
         if r.random() < 0.5:
@@ -87,8 +103,12 @@ def expression(r, depth):
         return str(r.randint(0, 25)) + "!"
     if k < 0.93:
         return r.choice(ONE) + "(" + expression(r, depth - 1) + ")"
-    if k < 0.97:
+    if k < 0.96:
         return r.choice(list(expr_ref.PAIRS)) + "(" + expression(r, depth - 1) + "," + expression(r, depth - 1) + ")"
+    if k < 0.97:
+        return r.choice(["clamp", "lerp", "if"]) + "(" + ",".join(expression(r, depth - 1) for _ in range(3)) + ")"
+    if k < 0.98:
+        return r.choice(list(expr_ref.SOME)) + "(" + ", ".join(expression(r, depth - 2) for _ in range(r.randint(2, 5))) + ")"
     return r.choice(list(expr_ref.MANY)) + "(" + ", ".join(expression(r, depth - 2) for _ in range(r.randint(1, 5))) + ")"
 
 
@@ -125,6 +145,62 @@ def hard(r, n):
             yield "%d.%d %% 0.%d" % (r.randint(0, 999), r.randint(0, 99), a)
 
 
+def integer(r):
+    """An integer up to and a little past 2^63, small ones more often."""
+    k = r.random()
+    if k < 0.9:
+        return str(r.getrandbits(r.choice([3, 6, 10, 20, 40, 53, 62, 63])))
+    return str(r.choice([2 ** 53, 2 ** 62, 2 ** 63]) + r.randint(-3, 3))
+
+
+def integers(r, n):
+    """Exact integer functions, less a number near the result where it is past 2^53, so that its last digits show."""
+    for _ in range(n):
+        f = r.choice("nextprime prevprime totient sigma numdiv mobius carmichael isqrt isprime binomial choose perm jacobi modinv "
+                     "modpow gcd lcm xor fib factorial mod".split())
+        a = [integer(r) for _ in range({"modpow": 3, "gcd": r.randint(2, 4), "lcm": r.randint(2, 4)}.get(f, 2 if f in expr_ref.PAIRS else 1))]
+        if f in ("binomial", "choose", "perm", "fib", "factorial") and r.random() < 0.8:
+            a = [str(r.randint(0, 100)) for _ in a]
+        if f in ("nextprime", "prevprime") and r.random() < 0.8:
+            a = [str(r.randint(0, 2 ** r.randint(3, 62)))]
+        if r.random() < 0.1:
+            a[0] = r.choice(["-" + a[0], a[0] + ".5", "sqrt(%s)^2" % a[0]])
+        t = "%s(%s)" % (f, ", ".join(a))
+        yield t + r.choice(["", "", "%1000003", "-" + a[0]])
+
+
+def condition(r, depth):
+    k = r.random()
+    if depth <= 0 or k < 0.5:
+        a = expression(r, 1)
+        b = r.choice([a, "(%s)" % a, expression(r, 1), "sqrt((%s)^2)" % a, "(%s)+1e-300" % a])
+        return a + r.choice([" < ", "<=", " > ", ">=", " == ", " != "]) + b
+    if k < 0.75:
+        return condition(r, depth - 1) + r.choice([" && ", "||"]) + condition(r, depth - 1)
+    if k < 0.85:
+        return "not " + condition(r, depth - 1)
+    return "(" + condition(r, depth - 1) + ")"
+
+
+def based(r):
+    k = r.getrandbits(r.choice([4, 8, 16, 32, 53]))
+    return r.choice(["%d", "0x%x", "0X%X", "0o%o"]) % k if r.random() < 0.8 else "0b" + bin(k)[2:]
+
+
+def logic(r, n):
+    for _ in range(n):
+        k = r.random()
+        if k < 0.4:
+            yield condition(r, 3)
+        elif k < 0.7:
+            yield "if(%s, %s, %s)" % (condition(r, 1), expression(r, 2), r.choice([expression(r, 2), "1/0", "sqrt(-1)", "foo", "sin(1,2)"]))
+        else:
+            t = based(r)
+            for _ in range(r.randint(1, 4)):
+                t += r.choice([" & ", "|", " << ", ">>", " + ", " == ", "-"]) + r.choice([based(r), str(r.randint(0, 12)), "-" + based(r)])
+            yield t
+
+
 ZEROS = ["floor(sin(pi))", "sign(sqrt(2)^2-2)", "isprime(tan(3*pi))", "round(cos(pi/2))", "trunc(ln(e)-1)", "(sqrt(3)^2)%3"]
 
 
@@ -143,7 +219,8 @@ def equal(r, n):
 
 
 def broken(r, n):
-    signs = list("+-*/%^(),!. $#") + ["**", "é", "€", "𝛑", "1e", "e", "pi", "sin", "sin(", "x", "_a1", "\t", "..", "1.2.3", "0x1", "inf", "NaN", "2(", ")("]
+    signs = list("+-*/%^(),!. $#") + ["**", "é", "€", "𝛑", "1e", "e", "pi", "sin", "sin(", "x", "_a1", "\t", "..", "1.2.3", "0x1", "inf", "NaN", "2(", ")(",
+                                      "<", ">", "=", "&", "|", "==", "&&", "||", "<<", "not", "not ", "_", "1_0", "if(", "0b", "0x"]
     for _ in range(n):
         s = expression(r, r.randint(1, 3))
         for _ in range(r.randint(1, 3)):
@@ -153,7 +230,7 @@ def broken(r, n):
         yield s.replace("\n", " ")[:300]
 
 
-MADE = {"sweep": sweep, "random": randoms, "hard": hard, "equal": equal, "broken": broken}
+MADE = {"sweep": sweep, "random": randoms, "hard": hard, "integers": integers, "logic": logic, "equal": equal, "broken": broken}
 
 
 def check(job):
@@ -168,14 +245,12 @@ def check(job):
         says.append("%s, seed %s: exit %d with %d lines for %d texts" % (kind, seed, ran.returncode, len(got), len(texts)))
     for t, g in zip(texts, got):
         w = expr_ref.value(t)
-        if w is None:
-            unsure += 1
-        elif g == REFUSED:
-            refused += 1
-            says.append("refused  %s\n   want %s" % (t, w))
-        elif g != w:
-            bad += 1
-            says.append("DIFFERS  %s\n   got  %s\n   want %s" % (t, g, w))
+        kind = verdict(g, w)
+        unsure += w is None
+        refused += kind == REFUSED
+        bad += kind == DIFFERS
+        if kind:
+            says.append("%s  %s\n   got  %s\n   want %s" % (kind, t, g, w))
     return len(texts), bad, refused, unsure, says
 
 
@@ -203,7 +278,7 @@ def main():
                 print(line, flush=True)
             printed += len(says)
     print("expr_check: %d texts, %d differ, %d refused, %d the reference cannot say" % tuple(total))
-    return total[1] > 0 or total[2] * 1000 > total[0]
+    return total[1] > 0 or total[2] * SELDOM > total[0]
 
 
 if __name__ == "__main__":

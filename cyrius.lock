@@ -1,20 +1,18 @@
-commit	1ace4d7ea0afda3353821ab3fd3f69ebeaa77480	abaco	https://github.com/MacCracken/abaco.git	2.8.0
-commit	ccdcd9c035e205c1373b3c0d2c5878004da6edbc	ai-hwaccel	https://github.com/MacCracken/ai-hwaccel.git	2.5.6
+commit	9cca9fff2ed5d7a924b2617830f6999640f25ee2	abaco	https://github.com/MacCracken/abaco.git	2.11.0
+commit	99737f3434ef806e6a850070300cf2bdc6330eae	ai-hwaccel	https://github.com/MacCracken/ai-hwaccel.git	2.6.1
 commit	6620ea417561ce8c36d024fa9f85376d6ecd53fe	libro	https://github.com/MacCracken/libro.git	2.15.0
 commit	8b02436de0d5ff709fab61eddef02f8bec6bd15d	patra	https://github.com/MacCracken/patra.git	1.17.3
 commit	0088b1f997233ebd2dbff3dae2796a714c0b5c20	sigil	https://github.com/MacCracken/sigil.git	3.14.9
-64632fec5f6e7cf23fa22f8de4f2e51cfff86af5cb0ef635eb0b91f0353f7fec  lib/abaco.cyr
-807532a0cfad2147fdb6ecebea11a5e2224611d89454349545f50b3daed59d9d  lib/ai-hwaccel.cyr
+1bba0e29f9cf9cacf2b217c63e386aafbe0c73362e78a5c475cd0235e0ca4e13  lib/abaco.cyr
+c70a15b9dfdc7e9f580cddd08e5b928bbd479917551337f2126743556b429ed9  lib/ai-hwaccel.cyr
 fa27785c5bd852b58a8194d8270d66595668fb48ef31ed9e5bdca903f6e3e474  lib/alloc.cyr
 f952980af337ed029e5845c133be16e808c8f9c1bdd30314eda097ddc6044649  lib/alloc_agnos.cyr
 4e0c65176fa134a0dcb2d0b84f9047a57f77ec8dd93add6580690550708690c6  lib/alloc_cx.cyr
 587c956cc397a3bea9e2ad9d0f301d292af2baabe9029747d0a15cd76d844a9b  lib/alloc_macos.cyr
 e91050299b57e2be54a5368a556ec6ce3812367fbc7905083fc47dfe7e817135  lib/alloc_scope.cyr
 c619612c2490fa422cc22e1dffbecf6d179d6ffc9b94a10a7bbaaf3f8abac195  lib/alloc_windows.cyr
-220e4f0930b43629186674402433bd757e8d172d579b66a466a1f4e0a3176e9c  lib/args.cyr
 32881ce1618037035f6cd9188f87751c05f598cf604571c9db854d083debb7fa  lib/args_agnos.cyr
 06d5ffff4c9de7d4e6e4472e4d9fcc9a79c1660282662756cee8675294b0b1d1  lib/args_macos.cyr
-96e704540f61e9122bd4cb61e94e2df9dcf5e0e15251126b0d8cdd7e6ebf5dbc  lib/args_win.cyr
 ef9668aa1fdbe57f295a33213764a09891404c7d7f4d076493cb6068e6305363  lib/assert.cyr
 41b08d4cf09e3622ce57e9d4b89c884d92c7845edf79b7d58053cc3bfb02013c  lib/atomic.cyr
 23370d016875106218809a89e8115ba5079137bcebe8ba07ffa54f33bbe90cf9  lib/bayan.cyr

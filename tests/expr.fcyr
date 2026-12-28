@@ -1,9 +1,10 @@
 # expr.fcyr — random expressions through the evaluator, under `cyrius fuzz --poison=ab --bounds`.
 #
-# One text in two is made by the grammar, and (E), -(-(E)), 1*(E), (E)/1 and (E)+0 have to give the f64 that E gives:
-# none of these steps rounds. The other texts are such ones with a few bytes changed, or random bytes. A text that fails
-# gives a reason and leaves the output as it was; the same text gives the same answer twice; memory that runs out costs
-# no more than the error's text; none leaves a block behind; and the heap does not grow with the number of texts.
+# One text in two is made by the grammar, and (E), -(-(E)), 1*(E), (E)/1, (E)+0 and (E)*3/3 have to give the f64 that E
+# gives, since a text is rounded once. The other texts are such ones with a few bytes changed, or random bytes. A text
+# that fails gives a reason and leaves the output as it was; the same text gives the same answer twice; memory that runs
+# out costs no more than the error's text; none leaves a block behind; and the heap does not grow with the number of
+# texts.
 
 include "lib/abaco.cyr"
 include "src/owned.cyr"

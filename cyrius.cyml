@@ -13,7 +13,7 @@ output = "build/muharrir"
 dce = true
 
 [deps]
-stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "fnptr", "chrono", "bayan", "float_text", "freelist", "sakshi"]
+stdlib = ["string", "fmt", "alloc", "vec", "str", "syscalls", "io", "fnptr", "chrono", "bayan", "float_text", "freelist", "atomic", "sakshi"]
 
 [lib]
 modules = [
@@ -29,6 +29,9 @@ modules = [
     "src/dirty.cyr",
     "src/recent.cyr",
     "src/prefs.cyr",
+    "src/progress.cyr",
+    "src/clipboard.cyr",
+    "src/keybinding.cyr",
 ]
 
 # What stands on another library is a bundle of its own, after the core one: dist/muharrir-expr.cyr, on abaco,
@@ -44,12 +47,11 @@ modules = ["src/history.cyr"]
 [lib.hw]
 modules = ["src/hw.cyr"]
 
-# lib/ holds the three libraries, so that the suites need no flag. To move one: its tag here, then
-# `cyrius deps --features expr,history,hw`. After abaco moves, tests/golden/expr-open.txt has to be written again
-# (scripts/oracle/open_rows.py).
+# lib/ holds the three libraries, so that the suites need no flag. To move one: its tag here, then delete cyrius.lock,
+# which holds the old commit, and run `cyrius deps --features expr,history,hw`.
 [deps.abaco]
 git = "https://github.com/MacCracken/abaco.git"
-tag = "2.8.0"
+tag = "2.11.0"
 modules = ["dist/abaco.cyr"]
 optional = true
 
@@ -61,7 +63,7 @@ optional = true
 
 [deps.ai-hwaccel]
 git = "https://github.com/MacCracken/ai-hwaccel.git"
-tag = "2.5.6"
+tag = "2.6.1"
 modules = ["dist/ai-hwaccel.cyr"]
 optional = true
 

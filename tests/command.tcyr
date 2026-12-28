@@ -438,6 +438,110 @@ fn test_no_memory(): i64 {
     return muharrir_buf_drop(&t);
 }
 
+# Checks whether the document is as it was saved.
+fn saved(h: *MuharrirCommandHistory, want, what): i64 {
+    return assert_eq(muharrir_command_history_is_saved(h), want, what);
+}
+
+fn test_save_point(): i64 {
+    var t: MuharrirBuf;
+    var h: MuharrirCommandHistory;
+    var c: MuharrirCommand;
+    muharrir_buf_init(&t);
+    test_group("the save point: undo and redo lead back to it");
+    muharrir_command_history_init(&h);
+    saved(&h, 1, "a new document");
+    run(&h, 1, &t);
+    saved(&h, 0, "an edit");
+    undone(&h, &t);
+    saved(&h, 1, "undone");
+    redone(&h, &t);
+    run(&h, 2, &t);
+    muharrir_command_history_mark_saved(&h);
+    saved(&h, 1, "saved with two edits");
+    undone(&h, &t);
+    saved(&h, 0, "one step before it");
+    undone(&h, &t);
+    saved(&h, 0, "the state at first is not the saved one any more");
+    redone(&h, &t);
+    redone(&h, &t);
+    saved(&h, 1, "redone up to it");
+    run(&h, 3, &t);
+    saved(&h, 0, "past it");
+    undone(&h, &t);
+    saved(&h, 1, "and back");
+
+    test_group("a new edit in place of the saved one");
+    undone(&h, &t);
+    run(&h, 9, &t);
+    saved(&h, 0, "as many edits, and another document");
+    undone(&h, &t);
+    saved(&h, 0, "nothing leads to the saved one");
+    redone(&h, &t);
+    saved(&h, 0, "nor this");
+    muharrir_command_history_mark_saved(&h);
+    saved(&h, 1, "until the next save");
+
+    test_group("a command that fails changes nothing");
+    make(&c, &limit_ops, 5, 0);
+    assert_eq(muharrir_command_history_execute(&h, &c, &t), THRESHOLD, "it fails");
+    saved(&h, 1, "still saved");
+    make(&c, &stuck_ops, 5, 0);
+    fine(muharrir_command_history_execute(&h, &c, &t), "one that cannot be undone");
+    assert_eq(muharrir_command_history_undo(&h, &t, 0), REVERSE_FAILED, "it stays");
+    saved(&h, 0, "not saved");
+
+    test_group("forgetting the commands does not change the document");
+    muharrir_command_history_clear(&h);
+    saved(&h, 0, "it was not saved, and is not now");
+    muharrir_command_history_mark_saved(&h);
+    muharrir_command_history_clear(&h);
+    saved(&h, 1, "it was, and is");
+    run(&h, 1, &t);
+    undone(&h, &t);
+    saved(&h, 1, "undone back to it");
+    run(&h, 1, &t);
+    muharrir_command_history_mark_saved(&h);
+    undone(&h, &t);
+    muharrir_command_history_clear(&h);
+    run(&h, 1, &t);
+    saved(&h, 0, "the saved one was among the commands to redo, which are gone");
+    muharrir_command_history_drop(&h);
+    saved(&h, 1, "dropped, it is as at first");
+
+    test_group("past the depth");
+    muharrir_command_history_init_with(&h, 2);
+    run(&h, 1, &t);
+    run(&h, 2, &t);
+    run(&h, 3, &t);
+    undone(&h, &t);
+    undone(&h, &t);
+    counts(&h, 0, 2, "nothing more to undo");
+    saved(&h, 0, "the state at first is out of reach");
+    redone(&h, &t);
+    muharrir_command_history_mark_saved(&h);
+    redone(&h, &t);
+    run(&h, 4, &t);
+    saved(&h, 0, "two steps past it");
+    undone(&h, &t);
+    undone(&h, &t);
+    saved(&h, 1, "the oldest command left, and the count holds");
+    muharrir_command_history_drop(&h);
+
+    test_group("a history that keeps nothing");
+    muharrir_command_history_init_with(&h, 0);
+    run(&h, 1, &t);
+    saved(&h, 0, "an edit all the same");
+    muharrir_command_history_mark_saved(&h);
+    saved(&h, 1, "saved");
+    make(&c, &push_ops, 2, 0);
+    fine(muharrir_command_history_push(&h, &c), "push");
+    saved(&h, 0, "an edit that the caller applied");
+    muharrir_command_history_drop(&h);
+    assert_eq(alive, 0, "every command was freed");
+    return muharrir_buf_drop(&t);
+}
+
 fn main(): i64 {
     begin();
     set_up();
@@ -447,6 +551,7 @@ fn main(): i64 {
     test_depth();
     test_failures();
     test_no_memory();
+    test_save_point();
     return outcome();
 }
 var r = main();

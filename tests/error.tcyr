@@ -25,6 +25,7 @@ fn main(): i64 {
     shows(MUHARRIR_ERR_EVAL_UNKNOWN_VARIABLE, "eval error: Unknown variable: why");
     shows(MUHARRIR_ERR_EVAL_PARSE, "eval error: Parse error: why");
     shows(MUHARRIR_ERR_EVAL_MATH, "eval error: Math error: why");
+    shows(MUHARRIR_ERR_EVAL_UNDECIDED, "eval error: Cannot be decided exactly: why");
 
     test_group("those that say it all without a message");
     var err: MuharrirError;
@@ -44,7 +45,7 @@ fn main(): i64 {
     test_group("eval_error_exposes_its_source: which codes are the evaluator's");
     var code = 0;
     while (code < 25) {
-        assert_eq(muharrir_error_is_eval(code), code >= 13 && code <= 18, "is_eval");
+        assert_eq(muharrir_error_is_eval(code), code >= 13 && code <= 19, "is_eval");
         code = code + 1;
     }
 

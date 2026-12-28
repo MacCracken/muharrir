@@ -1,0 +1,184 @@
+# clipboard.tcyr — the program's own clipboard, and copying and cutting as commands that can be undone.
+
+include "tests/core.cyr"
+
+# Checks what the clipboard holds, a text of any kind.
+fn holds(c: *MuharrirClipboard, kind: Str, want: cstring, what): i64 {
+    assert_eq(muharrir_clipboard_is_empty(c), 0, what);
+    assert_eq(muharrir_clipboard_holds(c, kind), 1, what);
+    var t: MuharrirText;
+    t.data = muharrir_clipboard_paste(c, kind);
+    t.len = muharrir_clipboard_len(c);
+    assert(t.data != 0, what);
+    return says(_muharrir_text_str(&t), want, what);
+}
+
+fn test_copy(): i64 {
+    var c: MuharrirClipboard;
+    test_group("empty at first");
+    muharrir_clipboard_init(&c);
+    assert_eq(muharrir_clipboard_is_empty(&c), 1, "empty");
+    assert_eq(muharrir_clipboard_len(&c), 0, "no bytes");
+    says(muharrir_clipboard_kind(&c), "", "no kind");
+    assert_eq(muharrir_clipboard_holds(&c, ""), 0, "not even something without a kind");
+    assert_eq(muharrir_clipboard_paste(&c, ""), 0, "nothing to paste");
+    assert_eq(muharrir_clipboard_paste_text(&c), 0, "nor a text");
+    muharrir_clipboard_clear(&c);
+    assert_eq(muharrir_clipboard_changes(&c), 0, "clearing it changes nothing");
+
+    test_group("a copy, by its kind");
+    var layer[8];
+    memcpy(&layer, "sky\0blue", 8);
+    fine(muharrir_clipboard_copy(&c, "rasa/layer", &layer, 8), "copy");
+    memset(&layer, 0, 8);
+    assert_eq(muharrir_clipboard_len(&c), 8, "eight bytes, one of them a NUL");
+    assert_eq(memeq(muharrir_clipboard_paste(&c, "rasa/layer"), "sky\0blue", 8), 1, "its own copy of them");
+    says(muharrir_clipboard_kind(&c), "rasa/layer", "their kind");
+    assert_eq(muharrir_clipboard_paste(&c, "rasa/colour"), 0, "no other kind");
+    assert_eq(muharrir_clipboard_paste(&c, "rasa/laye"), 0, "nor a part of its name");
+    assert_eq(muharrir_clipboard_paste_text(&c), 0, "and no text");
+    assert_eq(muharrir_clipboard_changes(&c), 1, "one change");
+    assert(muharrir_clipboard_paste(&c, "rasa/layer") != 0, "a paste leaves it there");
+
+    test_group("texts");
+    fine(muharrir_clipboard_copy_text(&c, "héllo"), "copy_text");
+    says(muharrir_clipboard_paste_text(&c), "héllo", "paste_text");
+    holds(&c, "text/plain", "héllo", "a text is of this kind");
+    assert_eq(muharrir_clipboard_paste(&c, "rasa/layer"), 0, "the layer is gone");
+    fine(muharrir_clipboard_copy_text(&c, ""), "a text of nothing");
+    assert_eq(muharrir_clipboard_is_empty(&c), 0, "is something");
+    holds(&c, "text/plain", "", "with an address");
+
+    test_group("what it holds can be copied onto it");
+    fine(muharrir_clipboard_copy_text(&c, "round"), "copy_text");
+    var at = muharrir_clipboard_paste(&c, "text/plain");
+    fine(muharrir_clipboard_copy(&c, muharrir_clipboard_kind(&c), at, 3), "copy");
+    holds(&c, "text/plain", "rou", "the first three bytes of itself");
+
+    test_group("cleared");
+    muharrir_clipboard_clear(&c);
+    assert_eq(muharrir_clipboard_is_empty(&c), 1, "empty again");
+    assert_eq(muharrir_clipboard_changes(&c), 6, "each change was counted");
+
+    test_group("without memory");
+    fine(muharrir_clipboard_copy(&c, "kind", "old", 3), "copy");
+    var n = 0;
+    while (n < 2) {
+        fl_fail_after(n);
+        var e = muharrir_clipboard_copy(&c, "another kind", "new", 3);
+        fl_fail_after(-1);
+        assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "a code");
+        holds(&c, "kind", "old", "it is as it was");
+        n = n + 1;
+    }
+    assert_eq(muharrir_clipboard_copy(&c, "kind", "x", 1 << 60), MUHARRIR_ERR_OUT_OF_MEMORY, "more than there is");
+    holds(&c, "kind", "old", "and still");
+    assert_eq(muharrir_clipboard_changes(&c), 7, "a copy that failed is no change");
+    return muharrir_clipboard_drop(&c);
+}
+
+# The document is a text; its commands take the first bytes off, and put them back.
+var document: i64[3];                             # a MuharrirBuf
+fn doc(): *MuharrirBuf { return &document; }
+fn shown(want: cstring, what): i64 { return says(muharrir_buf_str(doc()), want, what); }
+
+const LOCKED = 2002;
+var locked = 0;
+
+fn remove_apply(d, target: *MuharrirBuf): i64 {
+    if (locked == 1) { return LOCKED; }
+    target.len = target.len - 3;
+    memmove(target.ptr, target.ptr + 3, target.len);
+    return 0;
+}
+fn remove_reverse(d, target: *MuharrirBuf): i64 {
+    memmove(target.ptr + 3, target.ptr, target.len);
+    memcpy(target.ptr, "abc", 3);
+    target.len = target.len + 3;
+    return 0;
+}
+fn remove_says(d): cstring { return "Delete"; }
+var remove_ops[4];
+fn as_ops(p): *MuharrirCommandOps { return p; }
+
+# Makes `cmd` the cut of the document's first three bytes.
+fn cut(cmd: *MuharrirCommand, c: *MuharrirClipboard): i64 {
+    var t: *MuharrirCommandOps = as_ops(&remove_ops);
+    t.apply = &remove_apply;
+    t.reverse = &remove_reverse;
+    t.describe = &remove_says;
+    t.drop = 0;
+    var two: MuharrirCommand[2];
+    var b: *MuharrirBuf = doc();
+    fine(muharrir_clipboard_command(&two, c, "text/plain", b.ptr, 3), "the copy");
+    var second: *MuharrirCommand = &two + sizeof(MuharrirCommand);
+    second.data = 0;
+    second.ops = t;
+    return fine(muharrir_compound_init(cmd, "Cut", &two, 2), "the group");
+}
+
+fn test_commands(): i64 {
+    var c: MuharrirClipboard;
+    var h: MuharrirCommandHistory;
+    var cmd: MuharrirCommand;
+    muharrir_clipboard_init(&c);
+    muharrir_command_history_init(&h);
+    muharrir_buf_init(doc());
+    fine(_muharrir_buf_cstr(doc(), "abcdef"), "the document");
+
+    test_group("a copy as a command");
+    fine(muharrir_clipboard_command(&cmd, &c, "colour", "red", 3), "command");
+    assert_streq(muharrir_command_description(&cmd), "Copy", "its description");
+    assert_eq(muharrir_clipboard_is_empty(&c), 1, "nothing is copied before it is applied");
+    fine(muharrir_command_history_execute(&h, &cmd, 0), "execute");
+    holds(&c, "colour", "red", "copied");
+    fine(muharrir_command_history_undo(&h, 0, 0), "undo");
+    assert_eq(muharrir_clipboard_is_empty(&c), 1, "as it was before");
+    fine(muharrir_command_history_redo(&h, 0, 0), "redo");
+    holds(&c, "colour", "red", "and again");
+
+    test_group("a cut is one step");
+    cut(&cmd, &c);
+    fine(muharrir_command_history_execute(&h, &cmd, doc()), "execute");
+    shown("def", "cut out");
+    holds(&c, "text/plain", "abc", "and on the clipboard");
+    fine(muharrir_command_history_undo(&h, doc(), 0), "undo");
+    shown("abcdef", "back in the document");
+    holds(&c, "colour", "red", "and the clipboard holds the colour again");
+    fine(muharrir_command_history_redo(&h, doc(), 0), "redo");
+    shown("def", "cut out");
+    holds(&c, "text/plain", "abc", "and on the clipboard");
+
+    test_group("a cut that fails leaves the clipboard alone");
+    locked = 1;
+    cut(&cmd, &c);
+    fine(muharrir_clipboard_copy(&c, "colour", "blue", 4), "copy");
+    assert_eq(muharrir_command_history_execute(&h, &cmd, doc()), LOCKED, "the document is locked");
+    shown("def", "it is as it was");
+    holds(&c, "colour", "blue", "and so is the clipboard");
+    locked = 0;
+
+    test_group("a copy command without memory");
+    var n = 0;
+    while (n < 3) {
+        fl_fail_after(n);
+        var e = muharrir_clipboard_command(&cmd, &c, "a kind", "some bytes", 10);
+        fl_fail_after(-1);
+        assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "a code");
+        muharrir_command_drop(&cmd);
+        n = n + 1;
+    }
+    muharrir_command_history_drop(&h);
+    muharrir_clipboard_drop(&c);
+    assert_eq(muharrir_clipboard_is_empty(&c), 1, "dropped");
+    return muharrir_buf_drop(doc());
+}
+
+fn main(): i64 {
+    begin();
+    test_copy();
+    test_commands();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

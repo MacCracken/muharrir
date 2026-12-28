@@ -1,5 +1,5 @@
 # eval_lines.cyr — muharrir's expressions, which abaco evaluates, on every line of the standard input, for
-# scripts/oracle/open_rows.py. It reads the sources, so a change is seen before the bundle is.
+# scripts/oracle/golden.py. It reads the sources, so a change is seen before the bundle is.
 
 include "lib/abaco.cyr"
 include "src/owned.cyr"

@@ -20,5 +20,6 @@ Decisions about muharrir — what we chose, the context, and the consequences we
 ## Index
 
 - [0001](0001-cyrius-port.md) — The Rust crate says what, accuracy says how much
-- [0002](0002-expressions-by-abaco.md) — Expressions are abaco's, and what misses the limit is listed
+- [0002](0002-expressions-by-abaco.md) — Expressions are abaco's, and what misses the limit is listed (superseded by 0004)
 - [0003](0003-divergences.md) — The register of what differs from Rust 0.24.0
+- [0004](0004-expressions-exact-by-abaco.md) — Expressions are exact, and mean what abaco says they mean

@@ -12,6 +12,9 @@ include "src/selection.cyr"
 include "src/dirty.cyr"
 include "src/recent.cyr"
 include "src/prefs.cyr"
+include "src/progress.cyr"
+include "src/clipboard.cyr"
+include "src/keybinding.cyr"
 
 # Checks that the text `got` is `want`.
 fn says(got: Str, want: cstring, what): i64 {

@@ -16,10 +16,11 @@ include "src/selection.cyr"
 include "src/dirty.cyr"
 include "src/recent.cyr"
 include "src/prefs.cyr"
+include "src/keybinding.cyr"
 
-const ROUNDS = 24000;
+const ROUNDS = 30000;
 const ROOM = 600;
-const FORMS = 4;
+const FORMS = 5;
 
 var state = 0x2545F4914F6CDD1D;
 var bad = 0;
@@ -58,9 +59,14 @@ fn seed(k): cstring {
                 + "\"max_entries\":18446744073709551615}";
         }
         6 => { return "{\"message\":\"m\",\"severity\":\"Info\",\"source\":\"s\",\"seq\":0}"; }
-        _ => {
+        7 => {
             return "{\"seq\":18446744073709551615,\"source\":\"\",\"severity\":\"Error\","
                 + "\"message\":\"\\t\\u0001\",\"x\":[{}]}";
+        }
+        8 => { return "{\"keys\":[{\"context\":\"t\",\"action\":\"snap\",\"key\":\"Ctrl+K\"}]}"; }
+        _ => {
+            return "{\"keys\":[{\"key\":\"s\",\"action\":\"mute\",\"context\":\"t\"},[\"\",\"save\",\"Shift+Alt+F12\"],"
+                + "{\"context\":\"t\",\"action\":\"snap\",\"key\":\"\"}]}";
         }
     }
     return "";
@@ -104,13 +110,21 @@ fn input(buf, cap, form): i64 {
     return n;
 }
 
+# Three actions to give keys to: one value of the last form.
+fn some_keys(v): i64 {
+    muharrir_keys_init(v);
+    return muharrir_keys_register(v, "", "save", muharrir_key_parse("Ctrl+S"), 0)
+    | muharrir_keys_register(v, "t", "snap", muharrir_key_parse("S"), 0) | muharrir_keys_register(v, "t", "mute", 0, 0);
+}
+
 # A value of any form, which `form` tells: its type's own functions behind one name each.
 fn init(form, v): i64 {
     match form {
         0 => { return muharrir_hierarchy_init(v); }
         1 => { return muharrir_panels_init(v); }
         2 => { return muharrir_recent_init(v); }
-        _ => { return muharrir_notification_init(v); }
+        3 => { return muharrir_notification_init(v); }
+        _ => { return some_keys(v); }
     }
     return 0;
 }
@@ -119,7 +133,8 @@ fn drop(form, v): i64 {
         0 => { return muharrir_hierarchy_drop(v); }
         1 => { return muharrir_panels_drop(v); }
         2 => { return muharrir_recent_drop(v); }
-        _ => { return muharrir_notification_drop(v); }
+        3 => { return muharrir_notification_drop(v); }
+        _ => { return muharrir_keys_drop(v); }
     }
     return 0;
 }
@@ -128,7 +143,8 @@ fn from_json(form, v, text: Str, err: *MuharrirError): i64 {
         0 => { return muharrir_hierarchy_from_json(v, text, err); }
         1 => { return muharrir_panels_from_json(v, text, err); }
         2 => { return muharrir_recent_from_json(v, text, err); }
-        _ => { return muharrir_notification_from_json(v, text, err); }
+        3 => { return muharrir_notification_from_json(v, text, err); }
+        _ => { return muharrir_keys_from_json(v, text, err); }
     }
     return 0;
 }
@@ -137,7 +153,8 @@ fn to_json(form, v, out: *MuharrirBuf): i64 {
         0 => { return muharrir_hierarchy_to_json(v, out); }
         1 => { return muharrir_panels_to_json(v, out); }
         2 => { return muharrir_recent_to_json(v, out); }
-        _ => { return muharrir_notification_to_json(v, out); }
+        3 => { return muharrir_notification_to_json(v, out); }
+        _ => { return muharrir_keys_to_json(v, out); }
     }
     return 0;
 }

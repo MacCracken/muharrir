@@ -5,7 +5,6 @@
 # It prints basic.expected, but for the two lines that say what this machine has.
 
 include "lib/fs.cyr"
-include "lib/args.cyr"
 include "lib/thread.cyr"
 include "lib/process.cyr"
 include "lib/abaco.cyr"

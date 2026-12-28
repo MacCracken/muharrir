@@ -3,36 +3,46 @@
 ## [Unreleased]
 
 muharrir is a Cyrius library now, for Cyrius 6.7.24. Every feature of the Rust crate 0.24.0 is carried over. Where its results
-and the accurate ones differ, the accurate ones hold, but for expressions, which wait for abaco (Known limits).
+and the accurate ones differ, the accurate ones hold.
 
 ### Breaking
 - The Rust crate ends at 0.24.0. [Migrating from Rust](docs/guides/migrating-from-rust.md) says how to move, and
   [the register](docs/adr/0003-divergences.md) lists each difference with both values.
-- **expr**: stands on abaco 2.8.0 (was 1.1). A remainder takes the sign of the second number: `-7%3` is 2 (was -1).
-  `sign(0)` is 0 (was 1), `factorial(170)` is 7.257415615307999e306 (was 7.257415615307994e306), `mean(0.1,0.2,0.3)` is 0.2 (was
-  0.20000000000000004), and `gcd` and `lcm` refuse what is no integer.
+- **expr**: stands on abaco 2.11.0 (was 1.1), whose exact evaluation rounds a whole expression once: `0.1+0.2` is 0.3 (was
+  0.30000000000000004), `sin(pi)` is 0 (was 1.2246467991473532e-16). `sign(0)` is 0 (was 1), and `gcd` and `lcm` refuse what is no
+  integer.
+- **expr**: some texts mean something else. A remainder takes the sign of the second number: `-7%3` is 2 (was -1). A `%` before a name
+  or a parenthesis is a remainder: `10%(50)` is 10 (was 5). `fract(-1.25)` is 0.75 (was -0.25). `1/ln(0)` is 0 (was an error).
 - **expr**: an infinity or a NaN from a function is `MUHARRIR_ERR_EXPR_NOT_FINITE` (was a "Math error"), an error says less about
   its reason, and more than 256 signs, `^` or parentheses one inside another are refused.
 - **history**: entries are linked by SHA-256 (libro 2.15), not BLAKE3, and an action's details must be JSON.
 - **notification**: a toast's progress is an f64, rounded once.
 - **selection**: panels are in the order of their names.
-- **hw**: devices are named and ranked by ai-hwaccel 2.5.6.
+- **hw**: devices are named and ranked by ai-hwaccel 2.6.1.
 
 ### Added
 - Four bundles: `dist/muharrir.cyr`, on the standard library alone, `dist/muharrir-expr.cyr`, `dist/muharrir-history.cyr` and
   `dist/muharrir-hw.cyr`.
-- **expr**: `sigma`, `numdiv`, `mobius`, `carmichael`, `isqrt`, `jacobi`, `modinv` and `modpow`, with abaco 2.8.
-- Results are the same bits on x86_64 and aarch64 Linux and on Windows, but for a few expressions (Known limits).
+- **progress** module: how far a long operation is, for the thread that does it and the one that shows it, which can ask it to stop.
+- **clipboard** module: the program's own clipboard, by kind. Copying can be a command, and grouped with a removal it is a cut that
+  one undo takes back, the clipboard's old content included.
+- **keybinding** module: actions with their standard keys, by context; the user's own keys, saved as JSON; keys as texts such as
+  "Ctrl+Shift+S"; and conflicts, which are refused with the name of the action that has the key.
+- **command**: a save point. `muharrir_command_history_mark_saved` notes a save, and `muharrir_command_history_is_saved` is 1 again when
+  undo or redo leads back to it.
+- **expr**: comparisons, `&&`, `||`, `not`, `if(c, a, b)`, the operators of bits, integers in base 16, 8 and 2, `_` between digits, and
+  `binomial`, `choose`, `nextprime` and `totient`, which 0.24.0 refused. Also `gamma`, `lgamma`, `erf`, `erfc`, `cbrt`, `hypot`, `mod`,
+  `clamp`, `lerp`, `perm`, `svar`, `sstdev`, `sigma`, `numdiv`, `mobius`, `carmichael`, `isqrt`, `jacobi`, `modinv`, `modpow` and `xor`.
+- **expr**: `err.number` is the byte of the text that an error is about. What cannot be decided is `MUHARRIR_ERR_EVAL_UNDECIDED`.
+- Results are the same bits on x86_64 and aarch64 Linux and on Windows.
 - A failed allocation is an error code, and leaves the arguments as they were.
 - **prefs**: `load_or_default` returns why it fell back to the defaults.
 - `scripts/gates.sh`: everything CI runs, with an independent reference on exact integers and MPFR.
 
 ### Known limits
-- **expr** does not meet the library's error limit of half a unit in the last place. abaco 2.8.0 rounds at every step, and some of
-  its functions misround or give other bits on aarch64. `tests/golden/expr-open.txt` lists the 691 of 2,254 test expressions that
-  miss, and what is filed with abaco is in
-  [the record](docs/development/issues/2026-12-23-abaco-expressions-miss-the-limit.md).
-- **expr**: memory that runs out inside abaco ends the program.
+- **expr**: with this version of Cyrius an x86_64 program that evaluates expressions has to be built with `CYRIUS_DCE=0`: the
+  compiler's dead-code elimination refuses to write it.
+- **expr**: about one text in 5,000 of those that are made to be hard is refused as undecided, though it has a value.
 
 ## [0.24.0] - 2026-12-19
 

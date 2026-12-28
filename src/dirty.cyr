@@ -2,7 +2,8 @@
 #
 # A counter goes up with every change, and a save notes where it stands: a document is dirty when the two differ. It
 # knows nothing of the undo stacks. Call muharrir_dirty_mark after every edit, undo and redo; undoing back to the saved
-# content therefore still counts as dirty. (docs/development/roadmap.md lists the model that would see it.)
+# content therefore still counts as dirty. A program whose edits all are commands has the better model in
+# muharrir_command_history_is_saved, which sees it.
 
 struct MuharrirDirtyState { generation; save_point; }
 

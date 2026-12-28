@@ -1,0 +1,487 @@
+# keybinding.cyr — which key does what: actions with their standard keys, which the user can change, in contexts such as
+# "timeline", so that one key may do one thing there and another elsewhere.
+#
+# In one context a key has one action, and an action one key or none. The context "" holds everywhere; where another one
+# has the same key, that one goes first, and this is no conflict.
+
+# A key with its modifiers in one word: the modifiers from bit 32 up, and below them the key. 0 is no key.
+const MUHARRIR_MOD_CTRL = 0x100000000;
+const MUHARRIR_MOD_ALT = 0x200000000;
+const MUHARRIR_MOD_SHIFT = 0x400000000;
+const MUHARRIR_MOD_SUPER = 0x800000000;
+const _MUHARRIR_MODS = 0xF00000000;
+
+# A key that writes a character is that character's code point, a letter from A to Z its capital. The others are past
+# the last code point, in the order of _muharrir_key_name.
+enum MuharrirKey {
+    MUHARRIR_KEY_SPACE = 32;
+    MUHARRIR_KEY_ENTER = 0x110000;
+    MUHARRIR_KEY_ESCAPE = 0x110001;
+    MUHARRIR_KEY_TAB = 0x110002;
+    MUHARRIR_KEY_BACKSPACE = 0x110003;
+    MUHARRIR_KEY_DELETE = 0x110004;
+    MUHARRIR_KEY_INSERT = 0x110005;
+    MUHARRIR_KEY_HOME = 0x110006;
+    MUHARRIR_KEY_END = 0x110007;
+    MUHARRIR_KEY_PAGE_UP = 0x110008;
+    MUHARRIR_KEY_PAGE_DOWN = 0x110009;
+    MUHARRIR_KEY_LEFT = 0x11000A;
+    MUHARRIR_KEY_RIGHT = 0x11000B;
+    MUHARRIR_KEY_UP = 0x11000C;
+    MUHARRIR_KEY_DOWN = 0x11000D;
+    # F1, and after it F2 to F24.
+    MUHARRIR_KEY_F1 = 0x110100;
+}
+
+# How many keys have a name and no character, and how many function keys there are.
+const _MUHARRIR_KEYS_NAMED = 14;
+const _MUHARRIR_KEYS_F = 24;
+
+# The name of key MUHARRIR_KEY_ENTER + i, for 0 ≤ i < _MUHARRIR_KEYS_NAMED.
+#must_use
+#pure
+fn _muharrir_key_name(i): cstring {
+    match i {
+        0 => { return "Enter"; }
+        1 => { return "Escape"; }
+        2 => { return "Tab"; }
+        3 => { return "Backspace"; }
+        4 => { return "Delete"; }
+        5 => { return "Insert"; }
+        6 => { return "Home"; }
+        7 => { return "End"; }
+        8 => { return "PageUp"; }
+        9 => { return "PageDown"; }
+        10 => { return "Left"; }
+        11 => { return "Right"; }
+        12 => { return "Up"; }
+        13 => { return "Down"; }
+        _ => { }
+    }
+    return "";
+}
+
+# ── a key as a text ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+# 1 when the `n` bytes at p are the name `name`, in capitals or not.
+#must_use
+fn _muharrir_key_is(p, n, name: cstring): i64 {
+    if (strlen(name) != n) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (_muharrir_key_upper(load8(p + i)) != _muharrir_key_upper(load8(name + i))) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The capital of a letter from a to z, and any other code as it is.
+#must_use
+#pure
+fn _muharrir_key_upper(c): i64 {
+    if (c >= 97 && c <= 122) { return c - 32; }
+    return c;
+}
+
+# The word for `key` with the modifiers `mods`, a sum of MUHARRIR_MOD_*: what an event of the window system becomes. 0
+# when `key` is neither the code point of a character that can be seen, or of the space, nor a MUHARRIR_KEY_*.
+#must_use
+#pure
+fn muharrir_key(key, mods): i64 {
+    if ((mods & ~_MUHARRIR_MODS) != 0) { return 0; }
+    var named = key >= MUHARRIR_KEY_ENTER && key < MUHARRIR_KEY_ENTER + _MUHARRIR_KEYS_NAMED;
+    var function = key >= MUHARRIR_KEY_F1 && key < MUHARRIR_KEY_F1 + _MUHARRIR_KEYS_F;
+    if (named == 0 && function == 0) {
+        if (key < 32 || (key >= 127 && key < 160) || key > 0x10FFFF) { return 0; }
+        if (key >= 0xD800 && key <= 0xDFFF) { return 0; }                # half of a pair in UTF-16, no character
+    }
+    return mods | _muharrir_key_upper(key);
+}
+
+# The key that a text such as "Ctrl+Shift+S", "F5", "Alt+Left" or "Ctrl++" names, or 0. The modifiers are Ctrl, Alt,
+# Shift and Super, in any order and each once. Names may be in small letters. A key that writes a character is written
+# as that character, and the space as "Space".
+#must_use
+fn muharrir_key_parse(text: Str): i64 {
+    var p = str_data(text);
+    var n = str_len(text);
+    var mods = 0;
+    var from = 0;
+    loop {
+        var to = from + 1;                        # a + in the first place is the key itself
+        while (to < n && load8(p + to) != 43) { to = to + 1; }
+        if (to >= n) { break; }
+        var one = _muharrir_key_mod(p + from, to - from);
+        if (one == 0 || (mods & one) != 0) { return 0; }
+        mods = mods | one;
+        from = to + 1;
+    }
+    if (from >= n) { return 0; }
+    return muharrir_key(_muharrir_key_code(p + from, n - from), mods);
+}
+
+# The modifier that the `n` bytes at p name, or 0.
+#must_use
+fn _muharrir_key_mod(p, n): i64 {
+    if (_muharrir_key_is(p, n, "Ctrl") == 1) { return MUHARRIR_MOD_CTRL; }
+    if (_muharrir_key_is(p, n, "Alt") == 1) { return MUHARRIR_MOD_ALT; }
+    if (_muharrir_key_is(p, n, "Shift") == 1) { return MUHARRIR_MOD_SHIFT; }
+    if (_muharrir_key_is(p, n, "Super") == 1) { return MUHARRIR_MOD_SUPER; }
+    return 0;
+}
+
+# The key that the `n` bytes at p name, n > 0, without modifiers, or 0.
+#must_use
+fn _muharrir_key_code(p, n): i64 {
+    var a = load8(p);
+    if (n == 1) {
+        if (a <= 32 || a >= 127) { return 0; }    # a space alone is more likely a slip than the key
+        return a;
+    }
+    if (_muharrir_key_is(p, n, "Space") == 1) { return MUHARRIR_KEY_SPACE; }
+    var i = 0;
+    while (i < _MUHARRIR_KEYS_NAMED) {
+        if (_muharrir_key_is(p, n, _muharrir_key_name(i)) == 1) { return MUHARRIR_KEY_ENTER + i; }
+        i = i + 1;
+    }
+    if (_muharrir_key_upper(a) == 70 && n <= 3) {
+        var k = load8(p + 1) - 48;
+        if (k < 1 || k > 9) { return 0; }
+        if (n == 3) {
+            var d = load8(p + 2) - 48;
+            if (d < 0 || d > 9) { return 0; }
+            k = 10 * k + d;
+        }
+        if (k > _MUHARRIR_KEYS_F) { return 0; }
+        return MUHARRIR_KEY_F1 + k - 1;
+    }
+    # One character of two to four bytes.
+    var t: MuharrirText;
+    t.data = p;
+    t.len = n;
+    if (a < 0xC2 || n > 4 || _muharrir_is_utf8(_muharrir_text_str(&t)) == 0) { return 0; }
+    var more = 1 + (a >= 0xE0) + (a >= 0xF0);
+    if (n != more + 1) { return 0; }
+    var c = a & (0x3F >> more);
+    i = 1;
+    while (i < n) {
+        c = c << 6 | (load8(p + i) & 0x3F);
+        i = i + 1;
+    }
+    return c;
+}
+
+# Appends the text of `chord`, which muharrir_key_parse reads back, for a menu or a file: nothing for 0. The modifiers
+# are in the order Ctrl, Alt, Shift, Super. Returns MUHARRIR_ERR_OUT_OF_MEMORY, with `out` as it was, if memory is
+# refused.
+#must_use
+fn muharrir_key_put(out: *MuharrirBuf, chord): i64 {
+    if (chord == 0) { return MUHARRIR_ERR_NONE; }
+    var before = out.len;
+    var e = MUHARRIR_ERR_NONE;
+    if ((chord & MUHARRIR_MOD_CTRL) != 0) { e = e | _muharrir_buf_cstr(out, "Ctrl+"); }
+    if ((chord & MUHARRIR_MOD_ALT) != 0) { e = e | _muharrir_buf_cstr(out, "Alt+"); }
+    if ((chord & MUHARRIR_MOD_SHIFT) != 0) { e = e | _muharrir_buf_cstr(out, "Shift+"); }
+    if ((chord & MUHARRIR_MOD_SUPER) != 0) { e = e | _muharrir_buf_cstr(out, "Super+"); }
+    var key = chord & 0xFFFFFFFF;
+    if (key == MUHARRIR_KEY_SPACE) {
+        e = e | _muharrir_buf_cstr(out, "Space");
+    } elif (key >= MUHARRIR_KEY_F1) {
+        e = e | _muharrir_buf_cstr(out, "F") | _muharrir_buf_int(out, key - MUHARRIR_KEY_F1 + 1);
+    } elif (key >= MUHARRIR_KEY_ENTER) {
+        e = e | _muharrir_buf_cstr(out, _muharrir_key_name(key - MUHARRIR_KEY_ENTER));
+    } else {
+        var utf8[8];
+        e = e | _muharrir_buf_append(out, &utf8, _muharrir_key_utf8(key, &utf8), 1);
+    }
+    if (e != MUHARRIR_ERR_NONE) { out.len = before; }
+    return e;
+}
+
+# Writes the code point c in UTF-8 at `to`, which has room for four bytes, and returns how many it took.
+fn _muharrir_key_utf8(c, to): i64 {
+    if (c < 0x80) {
+        store8(to, c);
+        return 1;
+    }
+    var more = 1 + (c >= 0x800) + (c >= 0x10000);
+    var i = more;
+    while (i > 0) {
+        store8(to + i, 0x80 | (c & 0x3F));
+        c = c >> 6;
+        i = i - 1;
+    }
+    store8(to, ((0xFF00 >> (more + 1)) & 0xFF) | c);      # 0xC0, 0xE0 or 0xF0, and its bits
+    return more + 1;
+}
+
+# ── the actions ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# An action of a context: the key it has now, 0 for none, and its standard one.
+struct MuharrirBinding { action: MuharrirText; context: MuharrirText; chord; standard; }
+
+# The actions in the order in which they were registered.
+struct MuharrirKeys { bindings: MuharrirBuf; }
+
+#must_use
+fn _muharrir_keys_buf(k: *MuharrirKeys): *MuharrirBuf { return k; }
+
+# Binding `i`.
+#must_use
+fn _muharrir_keys_at(k: *MuharrirKeys, i): *MuharrirBinding { return k.bindings.ptr + sizeof(MuharrirBinding) * i; }
+
+# Makes `k` empty: no action is registered. It allocates nothing.
+fn muharrir_keys_init(k: *MuharrirKeys): i64 { return muharrir_buf_init(_muharrir_keys_buf(k)); }
+
+# Frees every action and leaves `k` empty.
+fn muharrir_keys_drop(k: *MuharrirKeys): i64 {
+    var i = 0;
+    while (i < k.bindings.len) {
+        _muharrir_binding_drop(_muharrir_keys_at(k, i));
+        i = i + 1;
+    }
+    return muharrir_buf_drop(_muharrir_keys_buf(k));
+}
+
+#must_use
+fn _muharrir_binding_context(b: *MuharrirBinding): *MuharrirText {
+    var p = b;
+    return p + offsetof(MuharrirBinding, context);
+}
+
+fn _muharrir_binding_drop(b: *MuharrirBinding): i64 {
+    _muharrir_text_drop(_muharrir_as_text(b));
+    return _muharrir_text_drop(_muharrir_binding_context(b));
+}
+
+# How many actions there are.
+#must_use
+fn muharrir_keys_len(k: *MuharrirKeys): i64 { return k.bindings.len; }
+
+# The name of action `i`, 0 ≤ i < the length. It lasts until another is registered.
+#must_use
+fn muharrir_keys_action(k: *MuharrirKeys, i): Str { return _muharrir_text_str(_muharrir_keys_at(k, i)); }
+
+# Its context, in the same way.
+#must_use
+fn muharrir_keys_context(k: *MuharrirKeys, i): Str {
+    return _muharrir_text_str(_muharrir_binding_context(_muharrir_keys_at(k, i)));
+}
+
+# The key that action `i` has now, or 0.
+#must_use
+fn muharrir_keys_chord(k: *MuharrirKeys, i): i64 {
+    var b: *MuharrirBinding = _muharrir_keys_at(k, i);
+    return b.chord;
+}
+
+# The key that action `i` has unless the user changes it, or 0.
+#must_use
+fn muharrir_keys_standard(k: *MuharrirKeys, i): i64 {
+    var b: *MuharrirBinding = _muharrir_keys_at(k, i);
+    return b.standard;
+}
+
+# The number of the action `action` of the context `context`, or -1.
+#must_use
+fn muharrir_keys_index(k: *MuharrirKeys, context: Str, action: Str): i64 {
+    var i = 0;
+    while (i < k.bindings.len) {
+        if (_muharrir_str_cmp(muharrir_keys_action(k, i), action) == 0) {
+            if (_muharrir_str_cmp(muharrir_keys_context(k, i), context) == 0) { return i; }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# The number of the action that has the key `chord` in just this context, or -1: what a dialog shows while the user
+# chooses a key.
+#must_use
+fn muharrir_keys_holder(k: *MuharrirKeys, context: Str, chord): i64 {
+    var i = 0;
+    while (i < k.bindings.len && chord != 0) {
+        if (muharrir_keys_chord(k, i) == chord) {
+            if (_muharrir_str_cmp(muharrir_keys_context(k, i), context) == 0) { return i; }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+# The number of the action that the key `chord` stands for while `context` has the focus, or -1: this context's own, or
+# else that of the context "", which holds everywhere.
+#must_use
+fn muharrir_keys_find(k: *MuharrirKeys, context: Str, chord): i64 {
+    var i = muharrir_keys_holder(k, context, chord);
+    if (i < 0) { i = muharrir_keys_holder(k, _muharrir_empty(), chord); }
+    return i;
+}
+
+# Registers `action` of `context`, both copied, with its standard key, or 0 for none. It has that key at once, unless
+# the user has given it to another action already: then it has none.
+#
+# It is MUHARRIR_ERR_KEY_CONFLICT when the action is registered, or another one of the context has the same standard
+# key, and the error's message is that action's name. So whether a program can start does not hang on what its user has
+# changed. On any error `k` is as it was. `err` may be 0.
+fn muharrir_keys_register(k: *MuharrirKeys, context: Str, action: Str, standard, err: *MuharrirError): i64 {
+    var i = muharrir_keys_index(k, context, action);
+    var j = 0;
+    while (j < k.bindings.len && i < 0 && standard != 0) {
+        if (muharrir_keys_standard(k, j) == standard) {
+            if (_muharrir_str_cmp(muharrir_keys_context(k, j), context) == 0) { i = j; }
+        }
+        j = j + 1;
+    }
+    if (i >= 0) { return muharrir_error_set(err, MUHARRIR_ERR_KEY_CONFLICT, muharrir_keys_action(k, i)); }
+    var b: MuharrirBinding;
+    b.standard = standard;
+    b.chord = standard;
+    if (muharrir_keys_holder(k, context, standard) >= 0) { b.chord = 0; }
+    var e = _muharrir_text_set(_muharrir_as_text(&b), action);
+    e = e | _muharrir_text_set(_muharrir_binding_context(&b), context);
+    if (e == MUHARRIR_ERR_NONE) {
+        e = _muharrir_buf_append(_muharrir_keys_buf(k), &b, 1, sizeof(MuharrirBinding));
+    }
+    if (e != MUHARRIR_ERR_NONE) {
+        _muharrir_binding_drop(&b);
+        return muharrir_error_set(err, e, _muharrir_empty());
+    }
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::keybinding", "action registered", "action", action, "context", context, 0,
+      0);
+    #endif
+    return e;
+}
+
+# Gives the action the key `chord`, or none for 0. It is MUHARRIR_ERR_KEY_UNKNOWN when there is no such action, and
+# MUHARRIR_ERR_KEY_CONFLICT, with the other action's name as the message, when another one of the context has the key:
+# take it from that one first. On an error `k` is as it was. `err` may be 0.
+fn muharrir_keys_bind(k: *MuharrirKeys, context: Str, action: Str, chord, err: *MuharrirError): i64 {
+    var i = muharrir_keys_index(k, context, action);
+    if (i < 0) { return muharrir_error_set(err, MUHARRIR_ERR_KEY_UNKNOWN, action); }
+    var j = muharrir_keys_holder(k, context, chord);
+    if (j >= 0 && j != i) {
+        return muharrir_error_set(err, MUHARRIR_ERR_KEY_CONFLICT, muharrir_keys_action(k, j));
+    }
+    var b: *MuharrirBinding = _muharrir_keys_at(k, i);
+    b.chord = chord;
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::keybinding", "key changed", "action", action, "context", context, "?bound",
+      chord != 0);
+    #endif
+    return MUHARRIR_ERR_NONE;
+}
+
+# Gives every action its standard key back.
+fn muharrir_keys_reset(k: *MuharrirKeys): i64 {
+    var i = 0;
+    while (i < k.bindings.len) {
+        var b: *MuharrirBinding = _muharrir_keys_at(k, i);
+        b.chord = b.standard;
+        i = i + 1;
+    }
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::keybinding", "standard keys restored", 0, 0, 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+# ── JSON ────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+# Appends what the user has changed as `{"keys":[{"context":…,"action":…,"key":"Ctrl+K"},…]}`, "" for no key. An action
+# with its standard key is left out, so that it follows when a later version of the program has another one. Returns
+# MUHARRIR_ERR_OUT_OF_MEMORY, with `out` as it was, if memory is refused.
+#must_use
+fn muharrir_keys_to_json(k: *MuharrirKeys, out: *MuharrirBuf): i64 {
+    var before = out.len;
+    var text: MuharrirBuf;
+    muharrir_buf_init(&text);
+    var e = _muharrir_buf_cstr(out, "{\"keys\":[");
+    var i = 0;
+    while (i < k.bindings.len) {
+        if (muharrir_keys_chord(k, i) != muharrir_keys_standard(k, i)) {
+            text.len = 0;
+            e = e | muharrir_key_put(&text, muharrir_keys_chord(k, i));
+            e = e | _muharrir_json_put_comma(out) | _muharrir_buf_cstr(out, "{");
+            e = e | _muharrir_json_put_key(out, "context") | _muharrir_json_put_str(out, muharrir_keys_context(k, i));
+            e = e | _muharrir_json_put_key(out, "action") | _muharrir_json_put_str(out, muharrir_keys_action(k, i));
+            e = e | _muharrir_json_put_key(out, "key") | _muharrir_json_put_str(out, muharrir_buf_str(&text));
+            e = e | _muharrir_buf_cstr(out, "}");
+        }
+        i = i + 1;
+    }
+    muharrir_buf_drop(&text);
+    return _muharrir_json_wrote(out, before, e | _muharrir_buf_cstr(out, "]}"));
+}
+
+# Gives the actions of `k` the keys that muharrir_keys_to_json wrote, and all others their standard keys: call it when
+# every action is registered. An action that is not registered is passed over. Where a key of the file is now another
+# action's standard one, that other action has none. A file that names an action twice, or gives a key to two actions of
+# one context, is refused. On an error `k` is as it was. `err` may be 0.
+fn muharrir_keys_from_json(k: *MuharrirKeys, text: Str, err: *MuharrirError): i64 {
+    var r: MuharrirJson;
+    var v = _muharrir_json_struct(&r, _muharrir_json_open(&r, text, err), 1);
+    var list = _muharrir_json_array(&r, _muharrir_json_field(&r, v, 0, "keys"));
+    var n = k.bindings.len;
+    # For each action its key, and whether the file named it.
+    var keys = 0;
+    if (r.code == MUHARRIR_ERR_NONE && n > 0) {
+        keys = _muharrir_region_alloc(_muharrir_json_mem(&r), 16 * n);
+        if (keys == 0) { _muharrir_json_refuse(&r, ""); }
+    }
+    var i = 0;
+    while (i < n && r.code == MUHARRIR_ERR_NONE) {
+        store64(keys + 16 * i, muharrir_keys_standard(k, i));
+        store64(keys + 16 * i + 8, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while (r.code == MUHARRIR_ERR_NONE && i < bayan_json_v_arr_len(list)) {
+        _muharrir_keys_read(&r, k, keys, bayan_json_v_arr_get(list, i));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n && r.code == MUHARRIR_ERR_NONE) {
+        var b: *MuharrirBinding = _muharrir_keys_at(k, i);
+        b.chord = load64(keys + 16 * i);
+        if (load64(keys + 16 * i + 8) == 0 && _muharrir_keys_taken(k, keys, i, b.chord) == 1) { b.chord = 0; }
+        i = i + 1;
+    }
+    var e = _muharrir_json_close(&r);
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::keybinding", "keys loaded", "?ok", e == MUHARRIR_ERR_NONE, 0, 0, 0, 0);
+    #endif
+    return e;
+}
+
+# Reads the entry `v` of the file into `keys`.
+fn _muharrir_keys_read(r: *MuharrirJson, k: *MuharrirKeys, keys, v): i64 {
+    v = _muharrir_json_struct(r, v, 3);
+    var context: Str = _muharrir_json_str(r, _muharrir_json_field(r, v, 0, "context"));
+    var action: Str = _muharrir_json_str(r, _muharrir_json_field(r, v, 1, "action"));
+    var text: Str = _muharrir_json_str(r, _muharrir_json_field(r, v, 2, "key"));
+    if (r.code != MUHARRIR_ERR_NONE) { return 0; }
+    var chord = muharrir_key_parse(text);
+    if (chord == 0 && str_len(text) > 0) { return _muharrir_json_refuse(r, "not the name of a key"); }
+    var i = muharrir_keys_index(k, context, action);
+    if (i < 0) { return 0; }
+    if (load64(keys + 16 * i + 8) == 1) { return _muharrir_json_refuse(r, "an action given twice"); }
+    if (_muharrir_keys_taken(k, keys, i, chord) == 1) { return _muharrir_json_refuse(r, "one key for two actions"); }
+    store64(keys + 16 * i, chord);
+    store64(keys + 16 * i + 8, 1);
+    return 0;
+}
+
+# 1 when the file gave the key `chord` to an action of the same context as action `i`, and not to `i` itself.
+#must_use
+fn _muharrir_keys_taken(k: *MuharrirKeys, keys, i, chord): i64 {
+    var j = 0;
+    while (j < k.bindings.len && chord != 0) {
+        if (j != i && load64(keys + 16 * j + 8) == 1 && load64(keys + 16 * j) == chord) {
+            if (_muharrir_str_cmp(muharrir_keys_context(k, j), muharrir_keys_context(k, i)) == 0) { return 1; }
+        }
+        j = j + 1;
+    }
+    return 0;
+}

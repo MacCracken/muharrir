@@ -1,0 +1,288 @@
+# keybinding.tcyr — keys as texts, actions and their contexts, conflicts, and the user's changes as JSON.
+
+include "tests/core.cyr"
+
+# Checks that `text` is the key `want`, and that the key is written as `as`.
+fn key(text: Str, want, as: cstring, what): i64 {
+    assert_eq(muharrir_key_parse(text), want, what);
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    fine(muharrir_key_put(&out, want), what);
+    says(muharrir_buf_str(&out), as, what);
+    return muharrir_buf_drop(&out);
+}
+
+fn no_key(text: Str, what): i64 { return assert_eq(muharrir_key_parse(text), 0, what); }
+
+fn test_keys(): i64 {
+    test_group("a key's text");
+    key("S", 83, "S", "a letter");
+    key("s", 83, "S", "is its capital");
+    key("Ctrl+S", MUHARRIR_MOD_CTRL | 83, "Ctrl+S", "with a modifier");
+    key("shift+CTRL+s", MUHARRIR_MOD_CTRL | MUHARRIR_MOD_SHIFT | 83, "Ctrl+Shift+S", "in any order");
+    key("Super+Shift+Alt+Ctrl+1", _MUHARRIR_MODS | 49, "Ctrl+Alt+Shift+Super+1", "all four");
+    key("+", 43, "+", "the plus");
+    key("Ctrl++", MUHARRIR_MOD_CTRL | 43, "Ctrl++", "with a modifier");
+    key("space", 32, "Space", "the space");
+    key("Alt+Left", MUHARRIR_MOD_ALT | MUHARRIR_KEY_LEFT, "Alt+Left", "an arrow");
+    key("pagedown", MUHARRIR_KEY_PAGE_DOWN, "PageDown", "a name");
+    key("F1", MUHARRIR_KEY_F1, "F1", "the first function key");
+    key("f24", MUHARRIR_KEY_F1 + 23, "F24", "the last");
+    key("F", 70, "F", "the letter F is none of them");
+    key("é", 0xE9, "é", "two bytes");
+    key("Ctrl+€", MUHARRIR_MOD_CTRL | 0x20AC, "Ctrl+€", "three");
+    key("𝄞", 0x1D11E, "𝄞", "four");
+
+    test_group("every named key can be read back");
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    var i = 0;
+    while (i < _MUHARRIR_KEYS_NAMED + _MUHARRIR_KEYS_F) {
+        var k = MUHARRIR_KEY_ENTER + i;
+        if (i >= _MUHARRIR_KEYS_NAMED) { k = MUHARRIR_KEY_F1 + i - _MUHARRIR_KEYS_NAMED; }
+        out.len = 0;
+        fine(muharrir_key_put(&out, MUHARRIR_MOD_ALT | k), "its text");
+        assert_eq(muharrir_key_parse(muharrir_buf_str(&out)), MUHARRIR_MOD_ALT | k, "and back");
+        i = i + 1;
+    }
+    var c = 33;
+    while (c < 0x3000) {
+        var word = muharrir_key(c, MUHARRIR_MOD_CTRL);
+        if (word != 0) {
+            out.len = 0;
+            fine(muharrir_key_put(&out, word), "its text");
+            if (muharrir_key_parse(muharrir_buf_str(&out)) != word) { assert_eq(c, 0, "a character comes back"); }
+        }
+        c = c + 1;
+    }
+    out.len = 0;
+    fine(muharrir_key_put(&out, 0), "no key");
+    assert_eq(out.len, 0, "has no text");
+    fl_fail_after(0);
+    muharrir_buf_drop(&out);
+    var e = muharrir_key_put(&out, MUHARRIR_MOD_CTRL | 83);
+    fl_fail_after(-1);
+    assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "without memory");
+    assert_eq(out.len, 0, "nothing is written");
+
+    test_group("texts that are no key");
+    no_key("", "nothing");
+    no_key(" ", "a blank");
+    no_key("Ctrl", "a modifier alone");
+    no_key("Ctrl+", "and nothing after it");
+    no_key("Ctrl+Ctrl+S", "one twice");
+    no_key("Ctrl +S", "a blank inside");
+    no_key("Meta+S", "no such modifier");
+    no_key("SS", "two letters");
+    no_key("F0", "no such function key");
+    no_key("F25", "nor this");
+    no_key("F01", "nor this");
+    no_key("F1x", "nor this");
+    no_key("Enterr", "no such name");
+    no_key("éé", "two characters");
+    no_key("\x7f", "a control character");
+    no_key("\xe9", "a byte that is no UTF-8");
+    no_key("\xe2\x82", "half a character");
+    no_key("\xc2\x85", "a control character of two bytes");
+
+    test_group("a key from an event");
+    assert_eq(muharrir_key(115, MUHARRIR_MOD_CTRL), muharrir_key_parse("Ctrl+S"), "a small letter");
+    assert_eq(muharrir_key(MUHARRIR_KEY_ENTER, 0), muharrir_key_parse("Enter"), "a named key");
+    assert_eq(muharrir_key(31, 0), 0, "a control character");
+    assert_eq(muharrir_key(0xD800, 0), 0, "half of a pair");
+    assert_eq(muharrir_key(0x11000E, 0), 0, "past the named keys");
+    assert_eq(muharrir_key(MUHARRIR_KEY_F1 + 24, 0), 0, "past the function keys");
+    assert_eq(muharrir_key(-1, 0), 0, "below 0");
+    return assert_eq(muharrir_key(83, 1), 0, "a modifier that is none");
+}
+
+fn k_of(text: Str): i64 { return muharrir_key_parse(text); }
+
+# Registers the actions that the tests use.
+fn actions(k: *MuharrirKeys): i64 {
+    muharrir_keys_init(k);
+    fine(muharrir_keys_register(k, "", "save", k_of("Ctrl+S"), 0), "save");
+    fine(muharrir_keys_register(k, "", "split", k_of("S"), 0), "split");
+    fine(muharrir_keys_register(k, "timeline", "snap", k_of("S"), 0), "snap");
+    return fine(muharrir_keys_register(k, "timeline", "mute", 0, 0), "mute");
+}
+
+# Checks which action the key `text` finds in `context`, "" for none.
+fn finds(k: *MuharrirKeys, context: Str, text: Str, want: cstring, what): i64 {
+    var i = muharrir_keys_find(k, context, k_of(text));
+    if (i < 0) { return assert_streq("", want, what); }
+    return says(muharrir_keys_action(k, i), want, what);
+}
+
+fn test_actions(): i64 {
+    var k: MuharrirKeys;
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    actions(&k);
+    test_group("a key finds an action by its context");
+    assert_eq(muharrir_keys_len(&k), 4, "four actions");
+    finds(&k, "", "Ctrl+S", "save", "everywhere");
+    finds(&k, "timeline", "Ctrl+S", "save", "also in a context");
+    finds(&k, "", "S", "split", "everywhere");
+    finds(&k, "mixer", "S", "split", "in a context that has nothing of its own");
+    finds(&k, "timeline", "S", "snap", "the context's own goes first");
+    finds(&k, "timeline", "M", "", "no action");
+    assert_eq(muharrir_keys_find(&k, "timeline", 0), -1, "no key finds none, though mute has none");
+    says(muharrir_keys_context(&k, 2), "timeline", "its context");
+    assert_eq(muharrir_keys_holder(&k, "timeline", k_of("Ctrl+S")), -1, "free in this context");
+    assert_eq(muharrir_keys_holder(&k, "timeline", k_of("S")), 2, "taken in this one");
+    assert_eq(muharrir_keys_index(&k, "timeline", "save"), -1, "save is no action of the timeline");
+
+    test_group("another key");
+    fine(muharrir_keys_bind(&k, "timeline", "mute", k_of("M"), &err), "bind");
+    finds(&k, "timeline", "M", "mute", "found");
+    finds(&k, "", "M", "", "only there");
+    assert_eq(muharrir_keys_standard(&k, 3), 0, "its standard is no key");
+    fine(muharrir_keys_bind(&k, "timeline", "mute", k_of("M"), &err), "the key that it has");
+    fine(muharrir_keys_bind(&k, "timeline", "snap", 0, &err), "none");
+    finds(&k, "timeline", "S", "split", "and the key is free for the one that holds everywhere");
+
+    test_group("conflicts");
+    assert_eq(muharrir_keys_bind(&k, "", "split", k_of("Ctrl+S"), &err), MUHARRIR_ERR_KEY_CONFLICT, "taken");
+    fails(&err, MUHARRIR_ERR_KEY_CONFLICT, "key already used by: save", "it says by what");
+    finds(&k, "", "S", "split", "it has its key still");
+    assert_eq(muharrir_keys_bind(&k, "", "nothing", k_of("X"), &err), MUHARRIR_ERR_KEY_UNKNOWN, "no such action");
+    fails(&err, MUHARRIR_ERR_KEY_UNKNOWN, "no such action: nothing", "it says which");
+    assert_eq(muharrir_keys_bind(&k, "", "split", k_of("Ctrl+S"), 0), MUHARRIR_ERR_KEY_CONFLICT, "with no record");
+    assert_eq(muharrir_keys_register(&k, "", "save", 0, &err), MUHARRIR_ERR_KEY_CONFLICT, "registered twice");
+    fails(&err, MUHARRIR_ERR_KEY_CONFLICT, "key already used by: save", "it says which");
+    assert_eq(muharrir_keys_register(&k, "timeline", "stretch", k_of("S"), &err), MUHARRIR_ERR_KEY_CONFLICT,
+      "the standard key of another one, which does not have it now");
+    fails(&err, MUHARRIR_ERR_KEY_CONFLICT, "key already used by: snap", "it says of which");
+    fine(muharrir_keys_register(&k, "timeline", "marker", k_of("M"), &err), "the user gave its key away");
+    assert_eq(muharrir_keys_chord(&k, 4), 0, "so it starts with none");
+    finds(&k, "timeline", "M", "mute", "and the user's choice holds");
+
+    test_group("the standard keys again");
+    muharrir_keys_reset(&k);
+    finds(&k, "timeline", "S", "snap", "snap");
+    finds(&k, "timeline", "M", "marker", "marker");
+    assert_eq(muharrir_keys_chord(&k, 3), 0, "mute has none");
+    muharrir_keys_drop(&k);
+    assert_eq(muharrir_keys_len(&k), 0, "dropped");
+
+    test_group("without memory");
+    var n = 0;
+    while (n < 3) {
+        fl_fail_after(n);
+        var e = muharrir_keys_register(&k, "timeline", "snap", k_of("S"), 0);
+        fl_fail_after(-1);
+        assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "a code");
+        assert_eq(muharrir_keys_len(&k), 0, "nothing is registered");
+        n = n + 1;
+    }
+    return muharrir_keys_drop(&k);
+}
+
+# Checks what a file of keys is refused for, and that nothing changes.
+fn refused(k: *MuharrirKeys, text: Str, want: cstring, what): i64 {
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    assert_eq(muharrir_keys_from_json(k, text, &err), MUHARRIR_ERR_JSON, what);
+    fails(&err, MUHARRIR_ERR_JSON, want, what);
+    assert_eq(muharrir_keys_from_json(k, text, 0), MUHARRIR_ERR_JSON, "with no record");
+    return finds(k, "timeline", "K", "snap", "the keys are as they were");
+}
+
+fn test_json(): i64 {
+    var k: MuharrirKeys;
+    var out: MuharrirBuf;
+    muharrir_buf_init(&out);
+    actions(&k);
+    test_group("only what the user changed is written");
+    fine(muharrir_keys_to_json(&k, &out), "to_json");
+    wrote(&out, "{\"keys\":[]}", "nothing");
+    fine(muharrir_keys_bind(&k, "timeline", "snap", k_of("K"), 0), "bind");
+    fine(muharrir_keys_bind(&k, "", "save", 0, 0), "bind");
+    fine(muharrir_keys_to_json(&k, &out), "to_json");
+    var file = "{\"keys\":[{\"context\":\"\",\"action\":\"save\",\"key\":\"\"}," +
+        "{\"context\":\"timeline\",\"action\":\"snap\",\"key\":\"K\"}]}";
+    says(muharrir_buf_str(&out), file, "two changes");
+
+    test_group("and read back");
+    muharrir_keys_reset(&k);
+    fine(muharrir_keys_bind(&k, "", "split", k_of("X"), 0), "a change that the file does not have");
+    fine(muharrir_keys_from_json(&k, muharrir_buf_str(&out), 0), "from_json");
+    finds(&k, "timeline", "K", "snap", "snap");
+    finds(&k, "", "Ctrl+S", "", "save has no key");
+    finds(&k, "", "S", "split", "split has its standard one");
+    out.len = 0;
+    fine(muharrir_keys_to_json(&k, &out), "to_json");
+    wrote(&out, file, "the same file again");
+
+    test_group("a file from another version of the program");
+    fine(muharrir_keys_from_json(&k, "{\"keys\":[{\"context\":\"timeline\",\"action\":\"mute\",\"key\":\"s\"}," +
+        "{\"context\":\"gone\",\"action\":\"gone\",\"key\":\"G\"}]}", 0), "from_json");
+    finds(&k, "timeline", "S", "mute", "the user's choice holds");
+    assert_eq(muharrir_keys_chord(&k, 2), 0, "against the standard key of snap, which has none");
+    finds(&k, "", "G", "", "an action that is not registered is passed over");
+    fine(muharrir_keys_from_json(&k, "{\"keys\":[{\"context\":\"\",\"action\":\"save\",\"key\":\"S\"}," +
+        "{\"context\":\"\",\"action\":\"split\",\"key\":\"Ctrl+S\"}]}", 0), "two that change places");
+    finds(&k, "", "S", "save", "one");
+    finds(&k, "", "Ctrl+S", "split", "and the other");
+
+    test_group("files that are refused");
+    fine(muharrir_keys_from_json(&k, "{\"keys\":[{\"context\":\"timeline\",\"action\":\"snap\",\"key\":\"K\"}]}", 0),
+      "a good one");
+    refused(&k, "{}", "json error: keys: missing", "no keys");
+    refused(&k, "{\"keys\":[{\"context\":\"\",\"action\":\"save\"}]}", "json error: key: missing",
+      "an entry without a key");
+    refused(&k, "{\"keys\":[{\"context\":\"\",\"action\":\"save\",\"key\":\"Hyper+S\"}]}",
+      "json error: key: not the name of a key", "no key");
+    refused(&k, "{\"keys\":[{\"context\":\"\",\"action\":\"save\",\"key\":\"A\"}," +
+      "{\"context\":\"\",\"action\":\"save\",\"key\":\"B\"}]}",
+      "json error: key: an action given twice", "two keys for one action");
+    refused(&k, "{\"keys\":[{\"context\":\"\",\"action\":\"save\",\"key\":\"A\"}," +
+      "{\"context\":\"\",\"action\":\"split\",\"key\":\"a\"}]}",
+      "json error: key: one key for two actions", "one key for two");
+    muharrir_keys_drop(&k);
+    fine(muharrir_keys_from_json(&k, "{\"keys\":[{\"context\":\"\",\"action\":\"save\",\"key\":\"A\"}]}", 0),
+      "with no actions");
+
+    test_group("without memory");
+    actions(&k);
+    fine(muharrir_keys_bind(&k, "timeline", "snap", k_of("K"), 0), "bind");
+    var n = 0;
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && n < 50) {
+        fl_fail_after(n);
+        e = muharrir_keys_from_json(&k, "{\"keys\":[]}", 0);
+        fl_fail_after(-1);
+        if (e != MUHARRIR_ERR_NONE) {
+            assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "a code");
+            finds(&k, "timeline", "K", "snap", "the keys are as they were");
+        }
+        n = n + 1;
+    }
+    assert_eq(e, MUHARRIR_ERR_NONE, "with memory enough it is read");
+    finds(&k, "timeline", "S", "snap", "the standard keys");
+    fine(muharrir_keys_bind(&k, "timeline", "snap", k_of("K"), 0), "bind");
+    muharrir_buf_drop(&out);
+    n = 0;
+    e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && n < 50) {
+        fl_fail_after(n);
+        e = muharrir_keys_to_json(&k, &out);
+        fl_fail_after(-1);
+        if (e != MUHARRIR_ERR_NONE) { assert_eq(out.len, 0, "nothing is written"); }
+        n = n + 1;
+    }
+    assert_eq(e, MUHARRIR_ERR_NONE, "with memory enough it is written");
+    muharrir_buf_drop(&out);
+    return muharrir_keys_drop(&k);
+}
+
+fn main(): i64 {
+    begin();
+    test_keys();
+    test_actions();
+    test_json();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

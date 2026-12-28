@@ -1,16 +1,18 @@
 """Writes the expressions that tests/expr.tcyr holds the evaluator to, from scripts/oracle/expr_ref.py and nothing else.
 
     python3 -I -B scripts/oracle/golden.py [--check]
+    python3 -I -B scripts/oracle/golden.py --texts                    # what to feed eval_lines
+    python3 -I -B scripts/oracle/golden.py --against <lines> ...      # what eval_lines gave, a file for each target
 
 - tests/golden/expr.txt: a text, a tab, and its line: 16 hex digits, or "!<code> <text>".
 - tests/golden/conflicts.txt: a text, what the Rust crate 0.24.0 gives for it, and the accurate line. The Rust column was
   measured once (rustc 1.100.1 on x86_64 Linux, whose sin and exp are glibc's) and is kept as it is; the third column is
   computed here.
 
-- docs/adr/0003-divergences.md: the same conflicts as a table, between its two markers, with what muharrir gives now, which
-  tests/golden/expr-open.txt records (open_rows.py).
+- docs/adr/0003-divergences.md: the same conflicts as a table, between its two markers.
 
---check changes nothing and exits 1 when a file is not what this would write.
+--check changes nothing and exits 1 when a file is not what this would write. --against exits 1 when a value differs, or when
+more texts than expr_check.SELDOM allows are refused as undecided. An error counts as one whatever its code and text.
 """
 import argparse
 import pathlib
@@ -154,14 +156,108 @@ max(0.1,0.2)
 abs(-3.5)
 (1+2)*2.5
 mean(1,2,3,4)
+0xFF
+0xff*2
+0b1010
+1_920*1_080
+cbrt(27)
+hypot(1920,1080)
+mod(-90,360)
+-90%360
+clamp(1.2,0,1)
+lerp(0,255,0.3)
+lerp(10,20,1/3)
+log(8,2)
+gamma(5)
+0.5!
+erf(0.5)
+min(3,1,2)
+max(0.1,0.2,0.3)
+binomial(52,5)
+choose(49,6)
+nextprime(1000)
+totient(36)
+gcd(1920,1080)
+gcd(1920,1080,720)
+lcm(24,30)
+1920/gcd(1920,1080)
+if(1920/1080 > 1.5, 16/9, 4/3)
+0.1+0.2 == 0.3
+0.1+0.2 != 0.3
+sqrt(2)^2 == 2
+sqrt(2)^2 < 2
+1 < 2 && 2 < 3
+1 < 2 < 3
+not 0
+not 1 == 2
+0 || 0.5
+if(0, 1/0, 7)
+0 && 1/0
+1 || foo
+0xF0 & 0x3C
+0xF0 | 0x0F
+xor(0xF0,0xFF)
+1 << 10
+-41 >> 3
+1/ln(0)
+fract(-1.25)
+50%(20)
 """.split("\n")[1:-1]
-EACH = {"sweep": 700, "random": 700, "hard": 500, "broken": 300}
+# Where a function's integers end.
+EDGES = """
+nextprime(9223372036854775782)
+nextprime(9223372036854775783)
+nextprime(1e20)
+prevprime(9223372036854775807)
+prevprime(3)
+prevprime(2)
+totient(9223372036854775783)
+totient(9223372036854775807)
+totient(0)
+totient(-1)
+binomial(1e18,5e17)
+binomial(1e18,1)
+binomial(62,31)
+binomial(66,33)
+binomial(67,33)
+binomial(4294967296,2)
+binomial(5,6)
+binomial(-1,1)
+choose(1e18,5e17)
+perm(20,20)
+perm(21,20)
+fib(92)
+fib(93)
+sigma(9223372036854775807)
+numdiv(9200527969062830400)
+isqrt(9223372036854775807)
+gcd(-9223372036854775807,49)
+lcm(9223372036854775807,2)
+modinv(3,9223372036854775807)
+modpow(3,-1,9223372036854775807)
+modpow(2,9223372036854775807,1)
+jacobi(2,1)
+1<<62
+1<<63
+9007199254740991|0
+9007199254740992|0
+0x20000000000000
+0x20000000000001
+factorial(170)
+factorial(171)
+factorial(170.6)
+factorial(170.7)
+(-1)!
+(-0.5)!
+""".split("\n")[1:-1]
+EACH = {"sweep": 700, "random": 700, "hard": 500, "integers": 400, "logic": 400, "broken": 300}
 
 
 def texts():
-    seen = set(CLOSE + EVERYDAY)
+    seen = set(CLOSE + EVERYDAY + EDGES)
     yield from CLOSE
     yield from EVERYDAY
+    yield from EDGES
     for kind, n in EACH.items():
         for t in expr_check.MADE[kind](random.Random("golden " + kind), n):
             if t not in seen and "\t" not in t:
@@ -178,27 +274,58 @@ def shown(line):
 
 
 def table(rows):
-    """The conflicts with three values: 0.24.0's, the accurate one, and what muharrir gives now (expr-open.txt)."""
-    now = {line.split("\t")[0]: line.split("\t")[1:] for line in (GOLDEN / "expr-open.txt").read_text().splitlines()}
-    out = ["| Expression | 0.24.0 | Accurate | muharrir on abaco 2.8.0 |\n|---|---|---|---|\n"]
-    for t, rust, _ in rows:
-        right = shown(expr_ref.value(t))
-        got = [right if g == "=" else shown(g) for g in now.get(t, ["="])]
-        out.append("| `%s` | %s | %s | %s |\n" % (t.replace("|", "\\|"), shown(rust), right,
-                   "accurate" if set(got) == {right} else got[0] if len(set(got)) == 1 else "%s, on aarch64 %s" % tuple(got)))
+    """The conflicts with both values: 0.24.0's and the accurate one."""
+    out = ["| Expression | 0.24.0 | Accurate |\n|---|---|---|\n"]
+    for t, rust, right in rows:
+        out.append("| `%s` | %s | %s |\n" % (t.replace("|", "\\|"), shown(rust), shown(right)))
     return "".join(out)
+
+
+def golden():
+    """Every text of the two tables with its accurate line, once."""
+    rows = {}
+    for name in ("expr.txt", "conflicts.txt"):
+        for line in (GOLDEN / name).read_text().splitlines():
+            fields = line.split("\t")
+            rows.setdefault(fields[0], fields[-1])
+    return rows
+
+
+def against(name, rows):
+    """Compares what an eval_lines gave for the texts of the tables with the tables. Returns how many differ and how many the
+    library refused to decide."""
+    got = pathlib.Path(name).read_bytes().decode().replace("\r\n", "\n").split("\n")[:-1]
+    if len(got) != len(rows):
+        sys.exit("golden: %s has %d lines for %d texts" % (name, len(got), len(rows)))
+    kinds = [expr_check.verdict(g, w) for g, w in zip(got, rows.values())]
+    for (t, w), g, kind in zip(rows.items(), got, kinds):
+        if kind:
+            print("%s  %s\n   got  %s\n   want %s" % (kind, t, g, w))
+    return kinds.count(expr_check.DIFFERS), kinds.count(expr_check.REFUSED)
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--check", action="store_true")
+    p.add_argument("--texts", action="store_true")
+    p.add_argument("--against", nargs="+", default=[])
     a = p.parse_args()
+    if a.texts:
+        sys.stdout.buffer.write("".join(t + "\n" for t in golden()).encode())
+        return 0
+    if a.against:
+        rows = golden()
+        counts = [against(name, rows) for name in a.against]
+        differ, refused = (sum(c) for c in zip(*counts))
+        print("golden: %d texts on %d targets, %d differ, %d refused" % (len(rows), len(counts), differ, refused))
+        return differ > 0 or refused * expr_check.SELDOM > len(rows) * len(counts)
     lines = [(t, expr_ref.value(t)) for t in texts()]
     conflicts = GOLDEN / "conflicts.txt"
     rows = [line.split("\t") for line in conflicts.read_text().splitlines()]
+    rows = [(t, rust, expr_ref.value(t)) for t, rust, _ in rows]
     want = {
         GOLDEN / "expr.txt": "".join("%s\t%s\n" % x for x in lines if x[1] is not None),
-        conflicts: "".join("%s\t%s\t%s\n" % (t, rust, expr_ref.value(t)) for t, rust, _ in rows),
+        conflicts: "".join("%s\t%s\t%s\n" % row for row in rows),
     }
     register = GOLDEN.parent.parent / "docs" / "adr" / "0003-divergences.md"
     before, _, rest = register.read_text().partition("<!-- conflicts -->\n")

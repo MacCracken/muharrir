@@ -1,5 +1,5 @@
-# core.bcyr — the twins of 0.24.0's criterion benches of the core modules, under their names. The Rust column is in
-# docs/benchmarks-rust-v-cyrius.md.
+# core.bcyr — the twins of 0.24.0's criterion benches of the core modules, under their names, and after them those of
+# the modules that 0.24.0 does not have. The Rust column is in docs/benchmarks-rust-v-cyrius.md.
 
 include "src/owned.cyr"
 include "src/error.cyr"
@@ -13,6 +13,9 @@ include "src/selection.cyr"
 include "src/dirty.cyr"
 include "src/recent.cyr"
 include "src/prefs.cyr"
+include "src/progress.cyr"
+include "src/clipboard.cyr"
+include "src/keybinding.cyr"
 
 const WINDOWS = 15;       # the least of these is the figure to read on a busy host
 const FOREVER = 0x7FFFFFFFFFFFFFFF;
@@ -330,6 +333,41 @@ fn prepare(): i64 {
     return 0;
 }
 
+var clip_words[16];
+fn clip(): *MuharrirClipboard { return &clip_words; }
+fn clipboard_copy_8000(): i64 {
+    must(muharrir_clipboard_copy(clip(), field, &many, 8000));
+    return 0;
+}
+
+var keys_words[4];
+fn bound(): *MuharrirKeys { return &keys_words; }
+# The worst case: a key that nothing has, looked for in a context and then everywhere.
+fn keys_find_in_200(): i64 {
+    sink = sink + muharrir_keys_find(bound(), field, 1);
+    return 0;
+}
+
+var progress_words[8];
+fn long(): *MuharrirProgress { return &progress_words; }
+fn progress_advance(): i64 {
+    sink = sink + muharrir_progress_advance(long(), 1);
+    return 0;
+}
+
+# What the three above work on.
+fn prepare_new(): i64 {
+    muharrir_clipboard_init(clip());
+    muharrir_keys_init(bound());
+    var i = 0;
+    while (i < 200) {
+        must(muharrir_keys_register(bound(), field, text(65, i), muharrir_key(0x4E00 + i, 0), 0));
+        i = i + 1;
+    }
+    must(muharrir_progress_init(long(), field, FOREVER));
+    return 0;
+}
+
 # rust benches/benchmarks.rs: every bench but those of expr, history and hw, which bridges.bcyr has
 fn main(): i64 {
     alloc_init();
@@ -362,6 +400,10 @@ fn main(): i64 {
     measure("recent_add_20", &recent_add_20, 200);
     measure("prefs_save", &prefs_save, 4);
     measure("prefs_load", &prefs_load, 40);
+    prepare_new();
+    measure("clipboard_copy_8000", &clipboard_copy_8000, 1000);
+    measure("keys_find_in_200", &keys_find_in_200, 1000);
+    measure("progress_advance", &progress_advance, 4000);
     xunlink(file[0]);
     if (sink == 1) { println("sink"); }
     if (failed != 0) { println("a bench failed"); }

@@ -20,10 +20,14 @@ The Rust crate ends at 0.24.0. The names follow one rule, `Type::method` → `mu
 
 ## What to look at
 
-- **Values.** Expressions are abaco 2.8's, where 0.24.0 had 1.1's. Most values are the same, some differ in their last digits, and
-  they will move again when abaco evaluates exactly. Compare values that you store with a tolerance, or store the text.
-- **`%` of a negative number**: `-7%3` is 2 and was -1.
-- **Errors.** `sqrt(-1)` is `MUHARRIR_ERR_EXPR_NOT_FINITE`, and an error's text says less: "Parse error" without the reason.
+- **Values.** An expression is worked out exactly and rounded once, where 0.24.0 rounded at every step. Many values differ in their last
+  digits, `0.1+0.2` being 0.3. Compare values that were stored before with a tolerance, or evaluate their texts again.
+- **`%`**: `-7%3` is 2 and was -1. Before a name or a parenthesis it is a remainder and was a percentage: `10%(50)` is 10 and was 5.
+- **`fract` of a negative number**: `fract(-1.25)` is 0.75 and was -0.25.
+- **Errors.** `sqrt(-1)` is `MUHARRIR_ERR_EXPR_NOT_FINITE`. An error's text says less, "Parse error" without the reason, but
+  `err.number` says where it is.
+- **Texts that were refused** can have a value now: `pi!`, `0x10`, `1 < 2`, `log(8,2)`, `binomial(52,5)`. The register has them all,
+  E1 to E13.
 - **Files.** Preferences, recent files, panels, properties, trees and notifications have the same JSON. A file of 0.24.0 loads
   here, and one from here loads there: this was checked with the crate itself, byte for byte.
 - **Audit chains.** libro hashes with SHA-256 now, where 0.24.0's used BLAKE3, so an entry's hash is another one.

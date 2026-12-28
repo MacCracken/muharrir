@@ -1,6 +1,8 @@
 # abaco 2.8.0: expressions miss the error limit — muharrir's exposure
 
-**Status:** 🟡 **OPEN**, waiting for abaco. This is a record of what muharrir is exposed to. The work is in abaco's repository.
+**Status:** ✅ **CLOSED** on 2026-12-27, with abaco 2.11.0. abaco closed all five issues in 2.9.0, and `muharrir_eval_f64` now calls its
+`Evaluator_eval_exact` ([ADR 0004](../../adr/0004-expressions-exact-by-abaco.md)): no value differs from the reference any more. The
+list `tests/golden/expr-open.txt` and its script are gone. What follows is the record as it stood.
 **Discovered:** 2026-12-23, on abaco 2.8.0 with cyrius 6.7.24.
 **Affects:** `muharrir_eval_f64`, `muharrir_eval_or`, `muharrir_eval_or_parse`, and nothing else in the library.
 
@@ -40,11 +42,3 @@ In daily use, on 1,500 random expressions of each kind, with numbers of up to tw
 | a percentage of a number | 20 % | 2 |
 | sine, cosine and tangent of whole degrees | 44 % | 64 |
 | `sqrt(a)` | 8 % | 1 |
-
-## When abaco has a new version
-
-1. Its tag in `cyrius.cyml`, and `cyrius deps --features expr,history,hw`.
-2. `bash scripts/gates.sh reference`: it names the rows that are right by now.
-3. `python3 -I -B scripts/oracle/open_rows.py <x86_64 lines> <aarch64 lines>` writes the list again, from the two files that step 2
-   leaves in `build/gates/`, and `scripts/oracle/golden.py` the table in the register.
-4. When the list is empty: the list, its script and this record go, and `docs/adr/0002-expressions-by-abaco.md` says so.

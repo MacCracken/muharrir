@@ -1,6 +1,5 @@
 # expr.tcyr — the bundle muharrir-expr: 0.24.0's 12 tests of its `expr` with exact values in place of its tolerances,
-# and the tables in tests/golden, which scripts/oracle/golden.py writes with MPFR. abaco does not get every row of those
-# right yet: the rows that it misses are in tests/golden/expr-open.txt, and all the others are held to the bit.
+# and the tables in tests/golden, which scripts/oracle/golden.py writes with MPFR and which hold every value to the bit.
 
 include "lib/thread.cyr"
 include "lib/abaco.cyr"
@@ -30,6 +29,16 @@ fn refuses(text: Str, code, want: cstring, what): i64 {
     return assert_eq(bits(other), bits(7.0), "eval_or gives the other value");
 }
 
+# Checks which byte of the text an error is said to be about.
+fn points(text: Str, at, what): i64 {
+    var v = 0;
+    var err: MuharrirError;
+    muharrir_error_init(&err);
+    assert(muharrir_eval_f64(text, &v, &err) != MUHARRIR_ERR_NONE, what);
+    assert_eq(err.number, at, what);
+    return muharrir_error_drop(&err);
+}
+
 fn test_values(): i64 {
     test_group("eval_arithmetic, eval_constants, eval_functions, eval_plain_number");
     gives("1 + 2 * 3", 7.0, "1 + 2 * 3");
@@ -41,6 +50,15 @@ fn test_values(): i64 {
     gives("abs(-42)", 42.0, "abs(-42)");
     gives("42.5", 42.5, "42.5");
     gives("  42.5\t", 42.5, "blanks around it");
+
+    test_group("a text is worked out exactly, and rounded once");
+    gives("0.1 + 0.2", 0.3, "0.1 + 0.2");
+    gives("1e16 + 1 - 1e16", 1.0, "nothing is lost on the way");
+    gives("sin(pi)", 0.0, "sin(pi)");
+    gives("sqrt(2)^2", 2.0, "sqrt(2)^2");
+    gives("4.35 * 100", 435.0, "4.35 * 100");
+    gives("1e308 * 10 / 1e307", 100.0, "a number on the way may be past the largest f64");
+    gives("if(0.1 + 0.2 == 0.3, 16/9, 1/0)", 1.7777777777777777, "only the branch that is chosen counts");
 
     test_group("eval_empty, eval_invalid");
     refuses("", MUHARRIR_ERR_EXPR_EMPTY, "empty expression", "nothing");
@@ -59,6 +77,21 @@ fn test_values(): i64 {
     refuses("2*(3", MUHARRIR_ERR_EVAL_PARSE, "eval error: Parse error", "not closed");
     refuses("2 $ 3", MUHARRIR_ERR_EVAL_PARSE, "eval error: Parse error", "no token");
     refuses("(-1)!", MUHARRIR_ERR_EVAL_MATH, "eval error: Math error", "(-1)!");
+    refuses("factorial(-1)", MUHARRIR_ERR_EVAL_MATH, "eval error: Math error: factorial",
+      "a function outside its domain");
+    refuses("asin(tanh(1e16))", MUHARRIR_ERR_EVAL_UNDECIDED, "eval error: Cannot be decided exactly: asin",
+      "too near to where it ends");
+
+    test_group("an error says where it is");
+    points("1+foo(2)", 2, "at the name");
+    points(" \t 1+foo(2)", 5, "in the text as it was given");
+    points("2*(3", 4, "at the end, where the parenthesis is missing");
+    points("2 $ 3", 2, "at the byte that is no part of an expression");
+    points("7 + 1/0", 5, "at the division");
+    points("1+asin(tanh(1e16))", 2, "at the function that cannot be decided");
+    points("1+2^-53+exp(-1e6)", 0 - 1, "nowhere, when it is the result's rounding");
+    points("1e308*10", 0, "a value that is not finite has no place");
+
     var cut: MuharrirText;
     cut.data = "1+1\0+1";
     cut.len = 6;
@@ -112,7 +145,7 @@ fn test_limits(): i64 {
         while (text.len + strlen(unit) < MUHARRIR_MAX_EXPR_LEN) { fine(_muharrir_buf_cstr(&text, unit), "a unit"); }
         fine(_muharrir_buf_cstr(&text, "1"), "and a 1");
         var code = muharrir_eval_f64(muharrir_buf_str(&text), &v, 0);
-        # 0.24.0 takes the first two. abaco 2.8 goes 256 levels deep, and refuses a text that would go deeper.
+        # 0.24.0 takes the first two. abaco goes 256 levels deep, and refuses a text that would go deeper.
         assert_eq(code, MUHARRIR_ERR_EVAL_PARSE, "the deepest text is safe");
         while (text.len <= MUHARRIR_MAX_EXPR_LEN) { fine(_muharrir_buf_cstr(&text, "1"), "too long"); }
         muharrir_eval_f64(muharrir_buf_str(&text), &v, &err);
@@ -128,15 +161,16 @@ fn test_limits(): i64 {
     gives(muharrir_buf_str(&deep), 1.0, "256 levels");
     muharrir_buf_drop(&deep);
 
-    test_group("unbounded_functions_are_rejected");
-    refuses("binomial(1e18, 5e17)", MUHARRIR_ERR_EXPR_UNSUPPORTED, "function not supported in editor fields: binomial",
-      "binomial");
-    refuses("1 + choose(1e18, 5e17)", MUHARRIR_ERR_EXPR_UNSUPPORTED, "function not supported in editor fields: choose",
-      "choose");
-    refuses("totient(9223372036854775783)", MUHARRIR_ERR_EXPR_UNSUPPORTED,
-      "function not supported in editor fields: totient", "totient");
-    refuses("nextprime(1e20)", MUHARRIR_ERR_EXPR_UNSUPPORTED, "function not supported in editor fields: nextprime",
-      "nextprime");
+    # unbounded_functions_are_rejected in 0.24.0, whose abaco could run without end on these. Now each has an end.
+    test_group("functions that 0.24.0 refuses");
+    gives("binomial(52, 5)", 2598960.0, "the hands of five cards");
+    gives("choose(49, 6)", 13983816.0, "six of 49");
+    gives("nextprime(1000)", 1009.0, "the first prime past 1,000");
+    gives("totient(9223372036854775783) % 1000", 782.0, "of a prime p it is p - 1");
+    refuses("binomial(1e18, 5e17)", MUHARRIR_ERR_EVAL_MATH, "eval error: Math error: binomial",
+      "past the largest integer");
+    refuses("1 + choose(1e18, 5e17)", MUHARRIR_ERR_EVAL_MATH, "eval error: Math error: choose", "the same in a sum");
+    refuses("nextprime(1e20)", MUHARRIR_ERR_EVAL_MATH, "eval error: Math error: nextprime", "no such integer");
 
     test_group("eval_error_exposes_its_source");
     return refuses("1/0", MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO, "eval error: Division by zero", "1/0");
@@ -174,26 +208,11 @@ fn line(text: Str, out: *MuharrirBuf): i64 {
     return 0;
 }
 
-# tests/golden/expr-open.txt, and how many of its lines were met in the tables.
-var open: i64[3];
-var met = 0;
+# How many texts of the tables abaco could not decide.
+var undecided = 0;
 
-# 1 when the `n` bytes at p are the text of a line of `open`.
-fn is_open(p, n): i64 {
-    var b: *MuharrirBuf = &open;
-    var i = 0;
-    while (i < b.len) {
-        var end = field_end(b, i);
-        if (end - i == n && memeq(b.ptr + i, p, n) == 1) { return 1; }
-        while (load8(b.ptr + end) != 10) { end = end + 1; }
-        i = end + 1;
-    }
-    return 0;
-}
-
-# Checks every line of a table but the open ones: its first field is the text, and its last the answer. An error counts
-# as one whatever its code: abaco 2.8 gives sqrt(-1) as a NaN and 1.1 as a "Math error". Returns how many lines
-# there are.
+# Checks every line of a table: its first field is the text, and its last the answer. An error counts as one whatever
+# its code, since which of a text's errors is named is each evaluator's own affair. Returns how many lines there are.
 fn holds_to(name: cstring): i64 {
     var b: MuharrirBuf;
     var got: MuharrirBuf;
@@ -218,8 +237,8 @@ fn holds_to(name: cstring): i64 {
         line(_muharrir_text_str(&text), &got);
         var right = _muharrir_str_cmp(muharrir_buf_str(&got), _muharrir_text_str(&want)) == 0
         || (load8(want.data) == 33 && load8(got.ptr) == 33);
-        if (is_open(text.data, text.len) == 1) {
-            met = met + 1;
+        if (right == 0 && got.len > 4 && memeq(got.ptr, "!19 ", 4) == 1) {
+            undecided = undecided + 1;
         } elif (right == 0) {
             assert(0, "a line of the table");
             file_write(1, text.data, text.len);
@@ -238,20 +257,14 @@ fn holds_to(name: cstring): i64 {
 }
 
 fn test_tables(): i64 {
-    table("tests/golden/expr-open.txt", &open);
-    test_group("tests/golden/expr.txt: the accurate answers, to the bit, but for the open rows");
-    assert_eq(holds_to("tests/golden/expr.txt"), 2198, "every line was read");
+    test_group("tests/golden/expr.txt: the accurate answers, to the bit");
+    var n = holds_to("tests/golden/expr.txt");
+    assert_eq(n, 3083, "every line was read");
     test_group("tests/golden/conflicts.txt: where 0.24.0 is not accurate");
-    assert_eq(holds_to("tests/golden/conflicts.txt"), 56, "every line was read");
-    var b: *MuharrirBuf = &open;
-    var lines = 0;
-    var i = 0;
-    while (i < b.len) {
-        lines = lines + (load8(b.ptr + i) == 10);
-        i = i + 1;
-    }
-    assert_eq(met, lines, "every open row is a row of the tables");
-    return muharrir_buf_drop(b);
+    n = n + holds_to("tests/golden/conflicts.txt");
+    assert_eq(n, 3083 + 56, "every line was read");
+    # The tables are made of hard texts. scripts/oracle/expr_check.py has the same limit.
+    return assert(undecided * 500 <= n, "no more than one text in 500 is refused as undecided");
 }
 
 fn as_str(s: Str): Str { return s; }
@@ -277,18 +290,42 @@ fn test_memory(): i64 {
     var scope = arena_allocator_growable(4096);
     fine(alloc_push(scope), "a scope");
     gives("1+1", 2.0, "1+1 in a scope");
+    gives("4*atan(1) - pi", 0.0, "constants that are worked out in a scope");
     alloc_pop();
     reset_via(scope);
     fine(alloc_push(scope), "the same memory again");
     memset(alloc(65536), 255, 65536);
     alloc_pop();
     gives("1+1", 2.0, "1+1 after it");
+    gives("4*atan(1) - pi", 0.0, "and after it");
+
+    test_group("each allocation of an evaluation refused in turn");
+    var refusing = test_allocator();
+    var n = 0;
+    var refusals = 0;
+    var e = MUHARRIR_ERR_OUT_OF_MEMORY;
+    while (e == MUHARRIR_ERR_OUT_OF_MEMORY && n < 1000) {
+        reset_via(refusing);
+        test_allocator_fail_after(refusing, n);
+        fine(alloc_push(refusing), "a scope that refuses");
+        v = 77;
+        e = muharrir_eval_f64(good, &v, 0);
+        alloc_pop();
+        if (e != MUHARRIR_ERR_NONE) {
+            refusals = refusals + 1;
+            assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "a refusal is a code");
+            assert_eq(v, 77, "and leaves the output");
+        }
+        n = n + 1;
+    }
+    assert_eq(e, MUHARRIR_ERR_NONE, "with memory enough there is a value");
+    assert_gt(refusals, 5, "there were allocations to refuse");
 
     test_group("without memory for the error's text");
     var err: MuharrirError;
     muharrir_error_init(&err);
     fl_fail_after(0);
-    var e = muharrir_eval_f64("foo(1)", &v, &err);
+    e = muharrir_eval_f64("foo(1)", &v, &err);
     fl_fail_after(-1);
     assert_eq(e, MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, "the code stands");
     return fails(&err, MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, "eval error: Unknown function: ", "the name does not");

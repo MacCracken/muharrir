@@ -3,12 +3,12 @@
 # This is the bundle muharrir-expr, which stands on abaco: its Evaluator reads and evaluates the text, and this module
 # trims it, bounds it, and turns abaco's codes into muharrir's.
 #
-# A plain number is read exactly right. A calculation can miss the library's error limit: abaco 2.8.0 rounds at every
-# step, and its functions are not all correctly rounded nor the same on every processor. What misses is listed in
-# tests/golden/expr-open.txt, and filed with abaco (UPSTREAM(L1), ADR 0002).
+# The text stands for the real number that it describes, and that number is rounded once: Evaluator_eval_exact gives 0.3
+# for 0.1+0.2 and 0 for sin(pi), with the same bits on every target (ADR 0002).
 
-# abaco's evaluators that no call is using. One is a map and an arena of 64 KiB on the heap that is never freed, so they
-# are kept and used again; a call takes one out, so that two threads never share it.
+# abaco's evaluators that no call is using. One keeps a map and its arenas on the heap, about 160 KiB for everyday
+# texts, and never frees them, so they are kept and used again; a call takes one out, so that two threads never share
+# it.
 const _MUHARRIR_EVALUATORS = 64;
 var _muharrir_evaluators: i64[64];
 
@@ -85,84 +85,55 @@ fn _muharrir_trim(s: Str): (i64, i64) {
     return (p, n);
 }
 
-# The first of the functions that 0.24.0 refuses that the text names, or 0. As there it is looked for anywhere in a text
-# with a "(".
-#must_use
-fn _muharrir_unbounded(p, n): cstring {
-    if (memchr(p, 40, n) < 0) { return 0; }
-    var name = "binomial\0choose\0nextprime\0totient\0";
-    while (load8(name) != 0) {
-        var len = strlen(name);
-        var i = 0;
-        while (i + len <= n) {
-            if (memeq(p + i, name, len) == 1) { return name; }
-            i = i + 1;
-        }
-        name = name + len + 1;
-    }
-    return 0;
-}
-
-# The name that abaco stopped at, an unknown variable's or that of the call which ends there, or 0. abaco gives a code
-# and no text, but its first error stops it, just after the token in question.
-#must_use
-fn _muharrir_eval_name(e, code): cstring {
-    var toks = eval_toks(e);
-    var i = eval_pos(e) - 1;
-    if (code != ABACO_ERR_UNKNOWN_VAR) {
-        var depth = 0;
-        while (i >= 0) {
-            var t = tok_type(toks, i);
-            if (t == TOK_RPAREN) { depth = depth + 1; }
-            if (t == TOK_LPAREN) { depth = depth - 1; }
-            i = i - 1;
-            if (depth == 0) { break; }
-        }
-    }
-    if (i < 0) { return 0; }
-    if (tok_type(toks, i) != TOK_IDENT) { return 0; }
-    return tok_val(toks, i);
-}
-
-# Makes `err` the error that abaco's `code` stands for, and returns muharrir's code.
-fn _muharrir_eval_fail(e, code, err: *MuharrirError): i64 {
-    var name = "";
-    if (code == ABACO_ERR_UNKNOWN_FN || code == ABACO_ERR_UNKNOWN_VAR || code == ABACO_ERR_ARITY) {
-        var found = _muharrir_eval_name(e, code);
-        if (found != 0) { name = found; }
-    }
+# Makes `err` the error that abaco's `code` stands for, and returns muharrir's code. `before` is how many bytes of the
+# caller's text stand before the one that abaco read.
+fn _muharrir_eval_fail(e, code, before, err: *MuharrirError): i64 {
+    if (code == ABACO_ERR_NOMEM) { return _muharrir_error_text(err, MUHARRIR_ERR_OUT_OF_MEMORY, "", 0, 0); }
+    var name = eval_err_name(e);
+    if (name == 0) { name = ""; }
+    var got = MUHARRIR_ERR_EVAL_PARSE;
     match code {
-        ABACO_ERR_DIV_ZERO => { return _muharrir_error_text(err, MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO, "", 0, 0); }
-        ABACO_ERR_UNKNOWN_FN => { return _muharrir_error_text(err, MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, name, 0, 0); }
-        ABACO_ERR_UNKNOWN_VAR => { return _muharrir_error_text(err, MUHARRIR_ERR_EVAL_UNKNOWN_VARIABLE, name, 0, 0); }
-        ABACO_ERR_MATH => { return _muharrir_error_text(err, MUHARRIR_ERR_EVAL_MATH, "", 0, 0); }
-        ABACO_ERR_INVALID => { return _muharrir_error_text(err, MUHARRIR_ERR_EVAL_INVALID, "", 0, 0); }
+        ABACO_ERR_DIV_ZERO => { got = _muharrir_error_text(err, MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO, "", 0, 0); }
+        ABACO_ERR_UNKNOWN_FN => { got = _muharrir_error_text(err, MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION, name, 0, 0); }
+        ABACO_ERR_UNKNOWN_VAR => { got = _muharrir_error_text(err, MUHARRIR_ERR_EVAL_UNKNOWN_VARIABLE, name, 0, 0); }
+        ABACO_ERR_MATH => { got = _muharrir_error_text(err, MUHARRIR_ERR_EVAL_MATH, name, 0, 0); }
+        ABACO_ERR_INVALID => { got = _muharrir_error_text(err, MUHARRIR_ERR_EVAL_INVALID, "", 0, 0); }
+        ABACO_ERR_UNDECIDED => { got = _muharrir_error_text(err, MUHARRIR_ERR_EVAL_UNDECIDED, name, 0, 0); }
         ABACO_ERR_ARITY => {
-            return _muharrir_error_text(err, MUHARRIR_ERR_EVAL_PARSE, "Function ", name,
+            got = _muharrir_error_text(err, MUHARRIR_ERR_EVAL_PARSE, "Function ", name,
               " got the wrong number of arguments");
         }
-        _ => { return _muharrir_error_text(err, MUHARRIR_ERR_EVAL_PARSE, "", 0, 0); }
+        _ => { got = _muharrir_error_text(err, MUHARRIR_ERR_EVAL_PARSE, "", 0, 0); }
     }
-    return MUHARRIR_ERR_EVAL_PARSE;
+    if (err != 0) {
+        var at = eval_err_at(e);
+        err.number = at;
+        if (at >= 0) { err.number = before + at; }
+    }
+    return got;
 }
 
-# Evaluates the `n` bytes at p, 1 to MUHARRIR_MAX_EXPR_LEN of them.
-fn _muharrir_eval(p, n, out, err: *MuharrirError): i64 {
+# Evaluates the `n` bytes at p, 1 to MUHARRIR_MAX_EXPR_LEN of them, which `before` others of the caller's text precede.
+fn _muharrir_eval(p, n, before, out, err: *MuharrirError): i64 {
     # abaco reads a C string, and would take what stands before a NUL for the whole text.
-    if (memchr(p, 0, n) >= 0) { return _muharrir_error_text(err, MUHARRIR_ERR_EVAL_PARSE, "", 0, 0); }
+    var nul = memchr(p, 0, n);
+    if (nul >= 0) {
+        _muharrir_error_text(err, MUHARRIR_ERR_EVAL_PARSE, "", 0, 0);
+        if (err != 0) { err.number = before + nul; }
+        return MUHARRIR_ERR_EVAL_PARSE;
+    }
     var text[1032];
     memcpy(&text, p, n);
     store8(&text + n, 0);
     var e = _muharrir_evaluator_take();
-    var v: f64 = Evaluator_eval(e, &text);
+    if (e == 0) { return _muharrir_error_text(err, MUHARRIR_ERR_OUT_OF_MEMORY, "", 0, 0); }
+    var v: f64 = Evaluator_eval_exact(e, &text);
     var code = eval_err(e);
     var got = MUHARRIR_ERR_NONE;
     if (code != ABACO_ERR_NONE) {
-        got = _muharrir_eval_fail(e, code, err);
+        got = _muharrir_eval_fail(e, code, before, err);
     } elif (v - v != 0.0) {
         got = _muharrir_error_text(err, MUHARRIR_ERR_EXPR_NOT_FINITE, "", 0, 0);
-        # A NaN's sign is the processor's: the error always holds the same one.
-        if (v != v) { v = 0x7FF8000000000000; }
         if (err != 0) { err.value = v; }
     } else {
         v = v + 0.0;                              # a zero has no sign
@@ -172,10 +143,13 @@ fn _muharrir_eval(p, n, out, err: *MuharrirError): i64 {
     return got;
 }
 
-# Evaluates the expression `text` with abaco and puts its value at `out`, an f64 and always finite. On a failure `out`
-# is as it was, and `err`, which may be 0, says why: MUHARRIR_ERR_EXPR_EMPTY, _TOO_LONG (more than MUHARRIR_MAX_EXPR_LEN
-# bytes), _UNSUPPORTED (`binomial`, `choose`, `nextprime` and `totient`), _NOT_FINITE, or one of the codes of
-# muharrir_error_is_eval.
+# Evaluates the expression `text` with abaco and puts at `out` the f64 nearest to its exact value, always finite. On a
+# failure `out` is as it was, and `err`, which may be 0, says why: MUHARRIR_ERR_EXPR_EMPTY, _TOO_LONG (more than
+# MUHARRIR_MAX_EXPR_LEN bytes), _NOT_FINITE, MUHARRIR_ERR_OUT_OF_MEMORY, or one of the codes of muharrir_error_is_eval,
+# with which err.number is the byte of `text` where the error is, and -1 when it has no place.
+#
+# An everyday text takes microseconds. One written to be slow is refused as MUHARRIR_ERR_EVAL_UNDECIDED after a fixed
+# amount of work, about two seconds.
 #
 # Threads may call it at the same time, each with 256 KiB of stack for the deepest text. It keeps what abaco allocates
 # for the next call, so a program that gives the whole heap back with alloc_reset() must not evaluate after that.
@@ -187,9 +161,7 @@ fn muharrir_eval_f64(text: Str, out, err: *MuharrirError): i64 {
         if (err != 0) { err.number = n; }
         return MUHARRIR_ERR_EXPR_TOO_LONG;
     }
-    var name = _muharrir_unbounded(p, n);
-    if (name != 0) { return _muharrir_error_text(err, MUHARRIR_ERR_EXPR_UNSUPPORTED, name, 0, 0); }
-    var e = _muharrir_eval(p, n, out, err);
+    var e = _muharrir_eval(p, n, p - str_data(text), out, err);
     #ifdef MUHARRIR_LOGGING
     var seen: MuharrirText;
     seen.data = p;
@@ -209,11 +181,12 @@ fn muharrir_eval_or(text: Str, otherwise: f64): f64 {
 }
 
 # As muharrir_eval_f64, but a text that fails is MUHARRIR_ERR_EXPR_PARSE_FAILED with the whole of it. One too long stays
-# what it is. 0.24.0 tries such a text as a plain number first. There is nothing left to try: every number that Rust's
-# parse::<f64> reads is an expression too, with the same value, but for its words for an infinity and a NaN, which are
-# no result.
+# what it is, and so does memory that is refused. 0.24.0 tries such a text as a plain number first. There is nothing
+# left to try: every number that Rust's parse::<f64> reads is an expression too, with the same value, but for its words
+# for an infinity and a NaN, which are no result.
 fn muharrir_eval_or_parse(text: Str, out, err: *MuharrirError): i64 {
     var e = muharrir_eval_f64(text, out, err);
     if (e == MUHARRIR_ERR_NONE || e == MUHARRIR_ERR_EXPR_TOO_LONG) { return e; }
+    if (e == MUHARRIR_ERR_OUT_OF_MEMORY) { return e; }
     return muharrir_error_set(err, MUHARRIR_ERR_EXPR_PARSE_FAILED, text);
 }

@@ -1,0 +1,175 @@
+# progress.tcyr — a long operation's progress: its fraction, how it ends, and threads that share it.
+
+include "lib/thread.cyr"
+include "tests/core.cyr"
+
+# Checks the fraction to the bit, or for a `want` of -1 that there is none.
+fn part(p: *MuharrirProgress, want, what): i64 {
+    var x = 77;
+    var known = muharrir_progress_fraction(p, &x);
+    if (want == -1) {
+        assert_eq(known, 0, what);
+        return assert_eq(x, 77, what);
+    }
+    assert_eq(known, 1, what);
+    return assert_eq(x, want, what);
+}
+
+fn test_counting(): i64 {
+    var p: MuharrirProgress;
+    test_group("a fraction is done/total, rounded once");
+    fine(muharrir_progress_init(&p, "Export", 3), "init");
+    says(muharrir_progress_label(&p), "Export", "the label, a copy");
+    assert_eq(muharrir_progress_total(&p), 3, "the total");
+    assert_eq(muharrir_progress_state(&p), MUHARRIR_PROGRESS_RUNNING, "it runs at once");
+    part(&p, 0, "0/3");
+    assert_eq(muharrir_progress_advance(&p, 1), 1, "go on");
+    part(&p, 0x3FD5555555555555, "1/3: 0.333…, the f64 below it is the nearest");
+    muharrir_progress_advance(&p, 1);
+    part(&p, 0x3FE5555555555555, "2/3");
+    muharrir_progress_advance(&p, 1);
+    part(&p, bits(1.0), "3/3");
+    assert_eq(muharrir_progress_is_active(&p), 1, "all done, and still not ended");
+    muharrir_progress_advance(&p, 5);
+    part(&p, bits(1.0), "never more than 1");
+    assert_eq(muharrir_progress_done(&p), 8, "though the count goes on");
+    muharrir_progress_drop(&p);
+
+    test_group("past 2^53, where the numbers themselves are no f64s");
+    # (2^62 + 1)/2^63 is 1/2 + 2^-63, nearest to 1/2; (2^63 - 2)/(2^63 - 1) is nearest to 1.
+    fine(muharrir_progress_init(&p, "", 0x7FFFFFFFFFFFFFFF), "init");
+    muharrir_progress_advance(&p, 0x4000000000000000);
+    part(&p, bits(0.5), "2^62/(2^63 - 1)");
+    muharrir_progress_advance(&p, 0x3FFFFFFFFFFFFFFE);
+    part(&p, bits(1.0), "(2^63 - 2)/(2^63 - 1)");
+    muharrir_progress_advance(&p, 0x7FFFFFFFFFFFFFFF);
+    assert_eq(muharrir_progress_done(&p), 0x7FFFFFFFFFFFFFFF, "the count stops at the largest number");
+    muharrir_progress_drop(&p);
+
+    test_group("a total that is not known");
+    fine(muharrir_progress_init(&p, "Scan", -4), "init");
+    assert_eq(muharrir_progress_total(&p), 0, "below 0 is not known");
+    muharrir_progress_advance(&p, 10);
+    part(&p, -1, "no fraction");
+    muharrir_progress_set_total(&p, 40);
+    part(&p, bits(0.25), "once it is known");
+    muharrir_progress_set_total(&p, -1);
+    part(&p, -1, "and not any more");
+    assert_eq(muharrir_progress_advance(&p, -3), 1, "less than nothing is nothing");
+    assert_eq(muharrir_progress_done(&p), 10, "the count is as it was");
+    assert_eq(muharrir_progress_end(&p, MUHARRIR_PROGRESS_DONE), 1, "done");
+    part(&p, bits(1.0), "what is done is whole");
+    return muharrir_progress_drop(&p);
+}
+
+fn test_ends(): i64 {
+    var p: MuharrirProgress;
+    test_group("asked to stop");
+    fine(muharrir_progress_init(&p, "Render", 100), "init");
+    assert_eq(muharrir_progress_cancel(&p), 1, "asked");
+    assert_eq(muharrir_progress_cancel(&p), 0, "a second time changes nothing");
+    assert_eq(muharrir_progress_state(&p), MUHARRIR_PROGRESS_STOPPING, "stopping");
+    assert_eq(muharrir_progress_is_active(&p), 1, "the work has not stopped yet");
+    assert_eq(muharrir_progress_advance(&p, 1), 0, "the work is told here");
+    assert_eq(muharrir_progress_done(&p), 1, "and its last unit counts");
+    assert_eq(muharrir_progress_end(&p, MUHARRIR_PROGRESS_CANCELLED), 1, "it stops");
+    assert_eq(muharrir_progress_is_active(&p), 0, "ended");
+    assert_eq(muharrir_progress_end(&p, MUHARRIR_PROGRESS_DONE), 0, "an end stays");
+    assert_eq(muharrir_progress_state(&p), MUHARRIR_PROGRESS_CANCELLED, "cancelled");
+    assert_eq(muharrir_progress_cancel(&p), 0, "nothing is left to stop");
+    muharrir_progress_drop(&p);
+
+    test_group("the other ends");
+    fine(muharrir_progress_init(&p, "Render", 100), "init");
+    assert_eq(muharrir_progress_end(&p, MUHARRIR_PROGRESS_STOPPING), 0, "no end");
+    assert_eq(muharrir_progress_end(&p, 5), 0, "nor is this");
+    assert_eq(muharrir_progress_end(&p, MUHARRIR_PROGRESS_FAILED), 1, "failed");
+    assert_eq(muharrir_progress_advance(&p, 1), 0, "it does not go on");
+    part(&p, bits(0.01), "it shows how far it came");
+    muharrir_progress_drop(&p);
+    fine(muharrir_progress_init(&p, "Render", 1), "init");
+    muharrir_progress_cancel(&p);
+    assert_eq(muharrir_progress_end(&p, MUHARRIR_PROGRESS_DONE), 1, "it had finished before it looked");
+    muharrir_progress_drop(&p);
+
+    test_group("the states' names");
+    assert_streq(muharrir_progress_state_name(MUHARRIR_PROGRESS_RUNNING), "running", "0");
+    assert_streq(muharrir_progress_state_name(MUHARRIR_PROGRESS_STOPPING), "stopping", "1");
+    assert_streq(muharrir_progress_state_name(MUHARRIR_PROGRESS_DONE), "done", "2");
+    assert_streq(muharrir_progress_state_name(MUHARRIR_PROGRESS_CANCELLED), "cancelled", "3");
+    assert_streq(muharrir_progress_state_name(MUHARRIR_PROGRESS_FAILED), "failed", "4");
+    assert_streq(muharrir_progress_state_name(9), "unknown", "none");
+
+    test_group("without memory");
+    fl_fail_after(0);
+    var e = muharrir_progress_init(&p, "a label that has no room", 2);
+    fl_fail_after(-1);
+    assert_eq(e, MUHARRIR_ERR_OUT_OF_MEMORY, "a code");
+    says(muharrir_progress_label(&p), "", "without its label");
+    muharrir_progress_advance(&p, 1);
+    part(&p, bits(0.5), "it can be used all the same");
+    return muharrir_progress_drop(&p);
+}
+
+const EACH = 20000;
+var common: i64[5];                               # a MuharrirProgress
+var ends: i64[5];                                 # for each thread, whether its end was the one that stayed
+
+fn of_all(): *MuharrirProgress { return &common; }
+
+fn works(k): i64 {
+    var i = 0;
+    while (i < EACH) {
+        muharrir_progress_advance(of_all(), k);
+        i = i + 1;
+    }
+    ends[k] = muharrir_progress_end(of_all(), MUHARRIR_PROGRESS_DONE);
+    return 0;
+}
+
+# Works until it is asked to stop.
+fn endless(k): i64 {
+    while (muharrir_progress_advance(of_all(), 1) == 1) { }
+    return muharrir_progress_end(of_all(), MUHARRIR_PROGRESS_CANCELLED);
+}
+
+fn test_threads(): i64 {
+    test_group("four threads advance one handle");
+    assert_eq(sizeof(MuharrirProgress), 40, "the room above");
+    fine(muharrir_progress_init(of_all(), "Shared", 10 * EACH), "init");
+    var t: i64[5];
+    var k = 1;
+    while (k <= 4) {
+        t[k] = thread_create(&works, k);
+        assert(t[k] != 0, "a thread");
+        k = k + 1;
+    }
+    k = 1;
+    while (k <= 4) {
+        thread_join(t[k]);
+        k = k + 1;
+    }
+    assert_eq(muharrir_progress_done(of_all()), 10 * EACH, "no unit is lost");
+    assert_eq(ends[1] + ends[2] + ends[3] + ends[4], 1, "one of them ended it");
+    muharrir_progress_drop(of_all());
+
+    test_group("one thread stops another's work");
+    fine(muharrir_progress_init(of_all(), "Endless", 0), "init");
+    var worker = thread_create(&endless, 0);
+    assert(worker != 0, "a thread");
+    while (muharrir_progress_done(of_all()) < 100) { sleep_ms(1); }
+    assert_eq(muharrir_progress_cancel(of_all()), 1, "asked to stop");
+    thread_join(worker);
+    assert_eq(muharrir_progress_state(of_all()), MUHARRIR_PROGRESS_CANCELLED, "and it did");
+    return muharrir_progress_drop(of_all());
+}
+
+fn main(): i64 {
+    begin();
+    test_counting();
+    test_ends();
+    test_threads();
+    return outcome();
+}
+var r = main();
+sys_exit_group(r);

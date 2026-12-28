@@ -1,6 +1,6 @@
 # 0002 — Expressions are abaco's, and what misses the limit is listed
 
-**Status**: Accepted
+**Status**: Superseded by [0004](0004-expressions-exact-by-abaco.md)
 **Date**: 2026-12-23
 
 ## Context
@@ -28,7 +28,7 @@ abaco, and the dependency stays.
   is right, and when a listed value changes.
 - **Five issues are filed with abaco**, and [a record](../development/issues/2026-12-23-abaco-expressions-miss-the-limit.md) here
   says what muharrir is exposed to until they are closed.
-- **The exact evaluator is kept outside the library**, in [scripts/oracle/exact](../../scripts/oracle/exact/README.md): it is
+- **The exact evaluator is kept outside the library**, in `scripts/oracle/exact`: it is
   offered to abaco, and it checks the reference.
 
 ### What meets the limit today

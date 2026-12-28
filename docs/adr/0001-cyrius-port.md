@@ -21,16 +21,16 @@ Cyrius too. The maintainer set the rules of the port:
 - **The error limit is half a unit in the last place, for every function that gives an f64.** Such a result is the exact value
   rounded once to the nearest f64, ties to even. No smaller limit can be held, and it leaves no function a reason for a larger
   one. A toast's progress and the memory shown in GiB meet it: they are quotients of integers, rounded once from exact integers.
-  Expressions are abaco's and do not all meet it yet: [ADR 0002](0002-expressions-by-abaco.md) says which, and what was filed.
+  Expressions are abaco's, and meet it since abaco evaluates them exactly: [ADR 0004](0004-expressions-exact-by-abaco.md).
 - **The reference is mathematics.** `scripts/oracle/expr_ref.py` evaluates expressions apart from the port, in Python's exact
-  integers and in MPFR's intervals, and says nothing where it cannot prove its answer. No expected value in `tests/` was copied from a run of the port or of the crate.
+  integers and fractions and in MPFR, and says nothing where it cannot tell. No expected value in `tests/` was copied from a run of the port or of the crate.
 - **Identical results.** `scripts/gates.sh` runs every suite on x86_64 ELF, aarch64 ELF (qemu) and x86_64 PE (wine), and compares
-  the value of every expression in the tables on each. Nine of those differ on aarch64, all of them abaco's (ADR 0002).
+  the value of every expression in the tables on each.
 - **Bundles.** The eight features without dependencies are one bundle, `dist/muharrir.cyr`, of which a build keeps what a program
   calls. `expr`, `history` and `hw` are bundles of their own after it, on abaco, libro and ai-hwaccel, so that a program pulls
   only what it needs.
 - **Memory.** Where Rust aborts when memory runs out, a function returns `MUHARRIR_ERR_OUT_OF_MEMORY` and leaves its arguments
-  as they were. What abaco and libro allocate is the exception.
+  as they were. What libro allocates is the exception.
 
 ### Simplified models, kept as they are
 

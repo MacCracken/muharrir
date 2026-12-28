@@ -44,8 +44,8 @@ cyrius test
 
 Every result is the exact one rounded once, on every target. That limit is never raised. An expected value comes from
 mathematics or a cited source, never from a run of the library: see [ADR 0001](docs/adr/0001-cyrius-port.md) and
-[getting started](docs/guides/getting-started.md#changing-a-function-that-computes). Expressions are abaco's: what misses there is
-listed in `tests/golden/expr-open.txt` and repaired in abaco, not here.
+[getting started](docs/guides/getting-started.md#changing-a-function-that-computes). Expressions are abaco's: what is off there is
+filed with abaco and repaired in it, not here.
 
 ## Testing Requirements
 
@@ -55,8 +55,8 @@ listed in `tests/golden/expr-open.txt` and repaired in abaco, not here.
 
 ```bash
 cyrius test                        # the suites
-cyrius bench tests                 # the benchmarks
-cyrius fuzz --poison=ab tests      # the fuzzers
+CYRIUS_DCE=0 cyrius bench tests                 # the benchmarks
+CYRIUS_DCE=0 cyrius fuzz --poison=ab tests      # the fuzzers
 cyrius coverage --exec --min 80    # coverage
 ```
 

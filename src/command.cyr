@@ -228,7 +228,10 @@ const _MUHARRIR_UNDO_DEPTH = 256;
 
 # The commands that can be undone and those that can be redone, the next one last in each. The history owns them. A
 # depth is unsigned, so -1 is no limit, and one of 0 keeps nothing.
-struct MuharrirCommandHistory { undo: MuharrirQueue; redo: MuharrirBuf; max_depth; }
+#
+# The document's place is the number of commands applied to it: `base`, those that the undo stack does not hold any
+# more, and those that it holds. `saved` is the place of the last save, or -1 when no undo or redo leads there.
+struct MuharrirCommandHistory { undo: MuharrirQueue; redo: MuharrirBuf; max_depth; base; saved; }
 
 # The two stacks inside `h`.
 #must_use
@@ -240,7 +243,7 @@ fn _muharrir_command_redo(h: *MuharrirCommandHistory): *MuharrirBuf {
     return p + offsetof(MuharrirCommandHistory, redo);
 }
 
-# Makes `h` an empty history that keeps 256 commands to undo.
+# Makes `h` an empty history that keeps 256 commands to undo, of a document that is as it was saved.
 fn muharrir_command_history_init(h: *MuharrirCommandHistory): i64 {
     return muharrir_command_history_init_with(h, _MUHARRIR_UNDO_DEPTH);
 }
@@ -248,12 +251,16 @@ fn muharrir_command_history_init(h: *MuharrirCommandHistory): i64 {
 # As muharrir_command_history_init, but it keeps `max_depth` commands, an unsigned number.
 fn muharrir_command_history_init_with(h: *MuharrirCommandHistory, max_depth): i64 {
     h.max_depth = max_depth;
+    h.base = 0;
+    h.saved = 0;
     _muharrir_queue_init(_muharrir_command_undo(h));
     return muharrir_buf_init(_muharrir_command_redo(h));
 }
 
-# Frees every command and leaves `h` empty.
+# Frees every command and leaves `h` as it was at first.
 fn muharrir_command_history_drop(h: *MuharrirCommandHistory): i64 {
+    h.base = 0;
+    h.saved = 0;
     var q: *MuharrirQueue = _muharrir_command_undo(h);
     _muharrir_commands_drop(_muharrir_queue_at(q, 0, sizeof(MuharrirCommand)), _muharrir_queue_len(q));
     q.gone = 0;
@@ -294,9 +301,35 @@ fn muharrir_command_history_redo_count(h: *MuharrirCommandHistory): i64 { return
 #must_use
 fn muharrir_command_history_max_depth(h: *MuharrirCommandHistory): i64 { return h.max_depth; }
 
-# Forgets every command.
+# Notes that the document was saved as it is now.
+fn muharrir_command_history_mark_saved(h: *MuharrirCommandHistory): i64 {
+    h.saved = _muharrir_command_place(h);
+    #ifdef MUHARRIR_LOGGING
+    _muharrir_event(SK_DEBUG, "muharrir::command", "save point set", "#place", h.saved, 0, 0, 0, 0);
+    #endif
+    return 0;
+}
+
+# 1 when the document is as it was last saved, or as it was at first: after a save, and again whenever undo or redo
+# leads back to it. It counts commands and does not compare documents, so every change has to go through `h`, and an
+# edit that types the old content in again is a change.
+#must_use
+fn muharrir_command_history_is_saved(h: *MuharrirCommandHistory): i64 { return h.saved == _muharrir_command_place(h); }
+
+# How many commands have been applied to the document and not undone.
+#must_use
+fn _muharrir_command_place(h: *MuharrirCommandHistory): i64 {
+    return h.base + muharrir_command_history_undo_count(h);
+}
+
+# Forgets every command. The document stays as it is, and a save of another state is out of reach.
 fn muharrir_command_history_clear(h: *MuharrirCommandHistory): i64 {
+    var place = _muharrir_command_place(h);
+    var saved = h.saved;
     muharrir_command_history_drop(h);
+    h.base = place;
+    h.saved = -1;
+    if (saved == place) { h.saved = place; }
     #ifdef MUHARRIR_LOGGING
     _muharrir_event(SK_DEBUG, "muharrir::command", "command history cleared", 0, 0, 0, 0, 0, 0);
     #endif
@@ -313,13 +346,18 @@ fn _muharrir_command_room(h: *MuharrirCommandHistory): i64 {
 
 # Puts `c`, which has been applied, on the undo stack, where there is room, and starts a new branch.
 fn _muharrir_command_record(h: *MuharrirCommandHistory, c: *MuharrirCommand): i64 {
+    if (h.saved > _muharrir_command_place(h)) { h.saved = -1; }          # it was among the commands to redo
     _muharrir_command_forget(h);
-    if (h.max_depth == 0) { return muharrir_command_drop(c); }
+    if (h.max_depth == 0) {
+        h.base = h.base + 1;
+        return muharrir_command_drop(c);
+    }
     var q: *MuharrirQueue = _muharrir_command_undo(h);
     var e = _muharrir_buf_append(_muharrir_queue_buf(q), c, 1, sizeof(MuharrirCommand));
     if (_muharrir_below(h.max_depth, _muharrir_queue_len(q)) == 1) {
         muharrir_command_drop(_muharrir_command_at(_muharrir_queue_at(q, 0, sizeof(MuharrirCommand)), 0));
         _muharrir_queue_shift(q, sizeof(MuharrirCommand));
+        h.base = h.base + 1;
     }
     return e;
 }

@@ -23,22 +23,30 @@ enum MuharrirErrorCode {
     MUHARRIR_ERR_EXPR_EMPTY = 8;
     # `number` is the length in bytes.
     MUHARRIR_ERR_EXPR_TOO_LONG = 9;
+    # 0.24.0's for the functions that could run without end. None can now, and no function gives this.
     MUHARRIR_ERR_EXPR_UNSUPPORTED = 10;
     # `value` is the infinity or the NaN.
     MUHARRIR_ERR_EXPR_NOT_FINITE = 11;
     MUHARRIR_ERR_EXPR_PARSE_FAILED = 12;
-    # `ExprError::Eval`, a code for each `EvalError`: muharrir_error_is_eval.
+    # `ExprError::Eval`, a code for each `EvalError`: muharrir_error_is_eval. `number` is the byte of the text where the
+    # error is, or -1.
     MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO = 13;
     MUHARRIR_ERR_EVAL_UNKNOWN_FUNCTION = 14;
     MUHARRIR_ERR_EVAL_UNKNOWN_VARIABLE = 15;
     MUHARRIR_ERR_EVAL_PARSE = 16;
     MUHARRIR_ERR_EVAL_MATH = 17;
     MUHARRIR_ERR_EVAL_INVALID = 18;
+    # Neither a value nor its absence can be proven. 0.24.0 has no such error.
+    MUHARRIR_ERR_EVAL_UNDECIDED = 19;
+    # A key that another action of the same context has: the message is that action's name.
+    MUHARRIR_ERR_KEY_CONFLICT = 20;
+    # An action that is not registered in that context.
+    MUHARRIR_ERR_KEY_UNKNOWN = 21;
 }
 
-# An error: its code, a MUHARRIR_ERR_EXPR_TOO_LONG's length or a MUHARRIR_ERR_IO's number, the value of a
-# MUHARRIR_ERR_EXPR_NOT_FINITE, and its message. Call muharrir_error_init on a new record before anything else, and
-# muharrir_error_drop when done with it.
+# An error: its code; a MUHARRIR_ERR_EXPR_TOO_LONG's length, a MUHARRIR_ERR_IO's number or an eval error's place; the
+# value of a MUHARRIR_ERR_EXPR_NOT_FINITE; and its message. Call muharrir_error_init on a new record before anything
+# else, and muharrir_error_drop when done with it.
 struct MuharrirError { code; number; value: f64; msg: MuharrirBuf; }
 
 # Makes `err` no error. It frees nothing.
@@ -96,7 +104,7 @@ fn _muharrir_error_text(err: *MuharrirError, code, a: cstring, b: cstring, c: cs
 #must_use
 #pure
 fn muharrir_error_is_eval(code): i64 {
-    return code >= MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO && code <= MUHARRIR_ERR_EVAL_INVALID;
+    return code >= MUHARRIR_ERR_EVAL_DIVISION_BY_ZERO && code <= MUHARRIR_ERR_EVAL_UNDECIDED;
 }
 
 # What an error's text says before its message.
@@ -123,6 +131,9 @@ fn _muharrir_error_kind(code): cstring {
         MUHARRIR_ERR_EVAL_PARSE => { return "eval error: Parse error"; }
         MUHARRIR_ERR_EVAL_MATH => { return "eval error: Math error"; }
         MUHARRIR_ERR_EVAL_INVALID => { return "eval error: Invalid expression"; }
+        MUHARRIR_ERR_EVAL_UNDECIDED => { return "eval error: Cannot be decided exactly"; }
+        MUHARRIR_ERR_KEY_CONFLICT => { return "key already used by: "; }
+        MUHARRIR_ERR_KEY_UNKNOWN => { return "no such action: "; }
         _ => { return "unknown error"; }
     }
     return "unknown error";
@@ -150,8 +161,9 @@ fn muharrir_error_display(err: *MuharrirError, out: *MuharrirBuf): i64 {
     } elif (err.code == MUHARRIR_ERR_EXPR_NOT_FINITE) {
         e = e | _muharrir_buf_cstr(out, _muharrir_error_value(err.value));
     } else {
-        # These two may come without a reason, since abaco gives none.
-        if ((err.code == MUHARRIR_ERR_EVAL_PARSE || err.code == MUHARRIR_ERR_EVAL_MATH) && m.len > 0) {
+        # These three may come without a reason.
+        if ((err.code == MUHARRIR_ERR_EVAL_PARSE || err.code == MUHARRIR_ERR_EVAL_MATH
+            || err.code == MUHARRIR_ERR_EVAL_UNDECIDED) && m.len > 0) {
             e = e | _muharrir_buf_cstr(out, ": ");
         }
         e = e | _muharrir_buf_append(out, m.ptr, m.len, 1);

@@ -1,0 +1,9 @@
+open: Dear reader
+cut: reader (not saved)
+undo: Dear reader
+cut: reader (not saved)
+save: reader
+undo: Dear reader (not saved)
+key already used by: save
+{"keys":[{"context":"","action":"save","key":"Ctrl+Shift+S"}]}
+Export: cancelled at 37.5 %

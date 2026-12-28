@@ -7,32 +7,19 @@
 Better models for those that are kept simplified ([ADR 0001](../adr/0001-cyrius-port.md)):
 
 - [ ] Quality tiers from a short measured render, or from the adapter's limits and features, and not from memory alone
-- [ ] A save point in the command history, so that undoing to it makes the document clean
 - [ ] Degrees in expressions: a sign or a mode
-
-Expressions, once abaco evaluates them exactly ([ADR 0002](../adr/0002-expressions-by-abaco.md)):
-
-- [ ] An empty `tests/golden/expr-open.txt`, and then without the list
-- [ ] `binomial`, `choose`, `nextprime` and `totient`, which 0.24.0 refused because abaco 1.1's could run without end
 
 Upstream, in other repositories:
 
-- [ ] **L1, abaco**: expressions miss the error limit, and a few differ by processor. Five issues are filed there, and
-  [the record](issues/2026-12-23-abaco-expressions-miss-the-limit.md) says what each is for
 - [ ] **L2, libro**: no function frees a chain or a verification's error, and `entry_new` does not look whether it got its memory
 - [ ] **L3, Cyrius's standard library**: `clock_now_ns` makes a system call each time, ten times what the shared page costs;
   `xmkdir_p` reports each failure as the same one
 - [ ] **L4, the Cyrius compiler**: `var x: Str = "literal"` at the top level, and a literal returned as a `Str`, stay C strings
-  without a warning, and fail when they are used. Since 6.7.20 dead-code elimination refuses some programs that use abaco's
-  `is_prime` ("corrupted 1 live function body"); muharrir's own programs build
+  without a warning, and fail when they are used. Since 6.7.20 dead-code elimination refuses x86_64
+  programs that evaluate expressions ("corrupted 1 live function body"), so they are built with `CYRIUS_DCE=0`: `EXPR` in
+  `scripts/gates.sh`, and the guides, until a pinned version writes them
 
-## Next — Interaction Primitives
-
-- [ ] `clipboard` module — internal typed clipboard with undo integration
-- [ ] `keybinding` module — context-sensitive shortcut registry, rebindable, conflict detection
-- [ ] `progress` module — cancelable progress handles for long operations
-
-## Future — Document & Polish
+## Next — Document & Polish
 
 - [ ] `document` module — metadata (id, timestamps, name), autosave with recovery
 - [ ] Hierarchy improvements — `find_by_id()`, `is_leaf()`, `node_count()`, tree mutation (reparent, insert, remove)

@@ -1,7 +1,6 @@
 # hw.tcyr — the bundle muharrir-hw: 0.24.0's 9 tests of its `hw`, the device names, and the JSON, on ai-hwaccel.
 
 include "lib/fs.cyr"
-include "lib/args.cyr"
 include "lib/thread.cyr"
 include "lib/process.cyr"
 include "lib/ai-hwaccel.cyr"

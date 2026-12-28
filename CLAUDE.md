@@ -23,8 +23,8 @@ The goal of this library is accuracy.
   this limit.**
 - Truth comes from exact mathematics and cited sources, never from what an implementation puts out, this one included.
 - Results are the same bits on every target. Slower is acceptable.
-- Expressions are abaco's. What misses the limit there is listed in `tests/golden/expr-open.txt` and filed with abaco. A value from
-  that list is never an expected one.
+- Expressions are abaco's: it says what a text means, and the reference in `scripts/oracle/` what its value is. A value that differs
+  is filed with abaco. What abaco cannot decide is an error, never a guess.
 - What differs from 0.24.0 has a row in `docs/adr/0003-divergences.md`, with both values.
 - Models documented as simplified stay as they are; better ones are listed in the roadmap.
 

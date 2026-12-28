@@ -59,6 +59,9 @@ flags() { # flags <target> : sets `flag` for cyrius and `how` to run what it bui
         pe) flag=(--win) how=(wine) ;;
     esac
 }
+# What a program that evaluates expressions is built with. The dead-code elimination of Cyrius 6.7.20 to 6.7.24 refuses to
+# write it for x86_64, "corrupted 1 live function body" (abaco's guide says so too, for a program with abaco alone).
+EXPR=(env CYRIUS_DCE=0)
 TARGETS=(elf)
 for t in aarch64:qemu-aarch64 pe:wine; do
     if command -v "${t#*:}" > /dev/null; then TARGETS+=("${t%%:*}"); else skip "everything on ${t%%:*} (no ${t#*:} on this host)"; fi
@@ -89,30 +92,29 @@ suites() { # suites <name> <target> [flags...] : every suite, each with a summar
     fi
 }
 
-# The expressions on every target against scripts/oracle/expr_ref.py: what misses is what tests/golden/expr-open.txt says,
-# no more and no less. The values that the suites hold the port to come from the reference alone, never from a run. The
-# exact evaluator offered to abaco stands behind the reference: two programs written apart that agree on every row.
+# The expressions on every target against scripts/oracle/expr_ref.py, which shares nothing with abaco: the tables of
+# tests/golden, constants to 75 places, and random texts of every kind, others with another SEED. The values that the
+# suites hold the library to come from the reference alone, never from a run.
 part_reference() {
-    local t x86="$OUT/eval-elf.lines" others=()
+    local t x86="$OUT/eval-elf.lines" lines=()
     if ! $PY -c 'import ctypes, sys; ctypes.CDLL("libmpfr.so.6")' 2> /dev/null; then
         skip "the reference (no libmpfr.so.6 on this host)"
         return
     fi
     run golden 'up to date' $PY scripts/oracle/golden.py --check
-    $PY scripts/oracle/open_rows.py --texts > "$OUT/texts"
+    $PY scripts/oracle/golden.py --texts > "$OUT/texts"
     for t in "${TARGETS[@]}"; do
         flags "$t"
-        run "eval-$t-build" 'OK \(' cyrius build "${flag[@]}" scripts/oracle/eval_lines.cyr "$OUT/eval-$t"
+        run "eval-$t-build" 'OK \(' "${EXPR[@]}" cyrius build "${flag[@]}" scripts/oracle/eval_lines.cyr "$OUT/eval-$t"
         "${how[@]}" "$OUT/eval-$t" < "$OUT/texts" 2> /dev/null | tr -d '\r' > "$OUT/eval-$t.lines"
+        cmp "$x86" "$OUT/eval-$t.lines" > /dev/null || fail "eval-$t (its lines are not ELF's)"
+        lines+=("$OUT/eval-$t.lines")
     done
-    has aarch64 && others=("$OUT/eval-aarch64.lines")
-    if has pe; then cmp "$x86" "$OUT/eval-pe.lines" > /dev/null || fail "eval-pe (its lines are not ELF's)"; fi
-    run open-rows ' 0 new, 0 right by now, 0 changed$' $PY scripts/oracle/open_rows.py --check "$x86" "${others[@]}"
-    run exact-build 'OK \(' cyrius build scripts/oracle/exact/eval_lines.cyr "$OUT/exact"
-    cut -f1 tests/golden/expr.txt | "$OUT/exact" | cmp - <(cut -f2- tests/golden/expr.txt) > /dev/null || fail "exact (its lines are not the reference's)"
-    # Constants to 75 places, against the digits that the On-Line Encyclopedia of Integer Sequences has.
-    [ "$("$OUT/exact" < scripts/oracle/exact/digits.txt | sort | uniq -c | tr -s ' ')" = " 9 0000000000000000" ] || fail "exact (a constant's digits)"
-    run exact-check ' 0 differ' $PY scripts/oracle/expr_check.py --n 5000 --seed "${SEED:-1}" "$OUT/exact"
+    run expressions ' 0 differ, [0-9]+ refused$' $PY scripts/oracle/golden.py --against "${lines[@]}"
+    # Constants to 75 places, against the digits that the On-Line Encyclopedia of Integer Sequences has (A000796, A001113,
+    # A002162, A002392, A002193, A049469, A049470): each line gives 0.
+    [ "$("$OUT/eval-elf" < scripts/oracle/digits.txt | sort | uniq -c | tr -s ' ')" = " 9 0000000000000000" ] || fail "expressions (a constant's digits)"
+    run random-expressions ' 0 differ' $PY scripts/oracle/expr_check.py --n 14000 --seed "${SEED:-1}" "$OUT/eval-elf"
 }
 
 # The bundles, included alone as a program does, with the events and without; and the examples, on every target.
@@ -143,7 +145,7 @@ sys_exit_group(r);
 END
     # The README's program is one that a reader can build.
     sed -n '/^```cyrius$/,/^```$/p' README.md | grep -v '^```' > "$OUT/readme.cyr"
-    run readme-build 'OK \(' cyrius build "$OUT/readme.cyr" "$OUT/readme"
+    run readme-build 'OK \(' "${EXPR[@]}" cyrius build "$OUT/readme.cyr" "$OUT/readme"
     run readme '^\(1, 2, 3\)$' "$OUT/readme"
     for t in "${TARGETS[@]}"; do
         flags "$t"
@@ -154,7 +156,7 @@ END
         done
         for e in docs/examples/*.expected; do
             e=$(basename "$e" .expected)
-            run "example-$e-$t-build" 'OK \(' cyrius build "${flag[@]}" "docs/examples/$e.cyr" "$OUT/$e-$t"
+            run "example-$e-$t-build" 'OK \(' "${EXPR[@]}" cyrius build "${flag[@]}" "docs/examples/$e.cyr" "$OUT/$e-$t"
             run "example-$e-$t" '.' "${how[@]}" "$OUT/$e-$t"
             # Two lines of basic.cyr say what the machine has.
             if ! diff <(tr -d '\r' < "$OUT/example-$e-$t.out" | grep -v '^Hardware: \|^  GPU memory: ') "docs/examples/$e.expected" \
@@ -192,8 +194,8 @@ part_suites() {
 part_aarch64() { if has aarch64; then suites test-aarch64 aarch64; fi; }
 part_pe() { if has pe; then suites test-pe pe; fi; }
 part_alone() {
-    run bench '^=== [1-9][0-9]* passed, 0 failed ===$' cyrius bench tests
-    run fuzz '^=== [1-9][0-9]* passed, 0 failed ===$' cyrius fuzz --poison=ab --bounds tests
+    run bench '^=== [1-9][0-9]* passed, 0 failed ===$' "${EXPR[@]}" cyrius bench tests
+    run fuzz '^=== [1-9][0-9]* passed, 0 failed ===$' "${EXPR[@]}" cyrius fuzz --poison=ab --bounds tests
 }
 
 lib_digest() { { find lib -type f | LC_ALL=C sort; echo cyrius.lock; } | xargs sha256sum | sha256sum; }

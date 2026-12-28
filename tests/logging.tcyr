@@ -87,6 +87,8 @@ fn test_command(): i64 {
     event(SK_DEBUG, "muharrir::command: undoing desc=\"a \\\"name\\\"\"");
     fine(muharrir_command_history_redo(&h, 0, 0), "redo");
     event(SK_DEBUG, "muharrir::command: redoing desc=\"a \\\"name\\\"\"");
+    muharrir_command_history_mark_saved(&h);
+    event(SK_DEBUG, "muharrir::command: save point set place=2");
     muharrir_command_history_clear(&h);
     event(SK_DEBUG, "muharrir::command: command history cleared");
     pair(&c, &good_ops, &good_ops);
@@ -287,6 +289,54 @@ fn test_selection(): i64 {
     return muharrir_panels_drop(&p);
 }
 
+fn test_progress(): i64 {
+    test_group("muharrir::progress");
+    var p: MuharrirProgress;
+    fine(muharrir_progress_init(&p, "Export", 8), "init");
+    event(SK_DEBUG, "muharrir::progress: started label=\"Export\" total=8");
+    muharrir_progress_advance(&p, 3);
+    event(SK_TRACE, "muharrir::progress: advanced label=\"Export\" done=3");
+    muharrir_progress_cancel(&p);
+    event(SK_DEBUG, "muharrir::progress: asked to stop label=\"Export\"");
+    seen = 0;
+    muharrir_progress_cancel(&p);
+    assert_eq(seen, 0, "it was asked already");
+    muharrir_progress_end(&p, MUHARRIR_PROGRESS_CANCELLED);
+    event(SK_DEBUG, "muharrir::progress: cancelled label=\"Export\" done=3");
+    return muharrir_progress_drop(&p);
+}
+
+fn test_clipboard(): i64 {
+    test_group("muharrir::clipboard");
+    var b: MuharrirClipboard;
+    muharrir_clipboard_init(&b);
+    fine(muharrir_clipboard_copy(&b, "layer", "sky", 3), "copy");
+    event(SK_DEBUG, "muharrir::clipboard: copied kind=\"layer\" len=3");
+    var c: MuharrirCommand;
+    fine(muharrir_clipboard_command(&c, &b, "colour", "red!", 4), "command");
+    fine(muharrir_command_apply(&c, 0), "apply");
+    event(SK_DEBUG, "muharrir::clipboard: swapped kind=\"colour\" len=4");
+    muharrir_command_drop(&c);
+    muharrir_clipboard_clear(&b);
+    event(SK_DEBUG, "muharrir::clipboard: cleared kind=\"\" len=0");
+    return muharrir_clipboard_drop(&b);
+}
+
+fn test_keybinding(): i64 {
+    test_group("muharrir::keybinding");
+    var k: MuharrirKeys;
+    muharrir_keys_init(&k);
+    fine(muharrir_keys_register(&k, "timeline", "snap", muharrir_key_parse("S"), 0), "register");
+    event(SK_DEBUG, "muharrir::keybinding: action registered action=\"snap\" context=\"timeline\"");
+    fine(muharrir_keys_bind(&k, "timeline", "snap", 0, 0), "bind");
+    event(SK_DEBUG, "muharrir::keybinding: key changed action=\"snap\" context=\"timeline\" bound=false");
+    muharrir_keys_reset(&k);
+    event(SK_DEBUG, "muharrir::keybinding: standard keys restored");
+    muharrir_keys_from_json(&k, "{}", 0);
+    event(SK_DEBUG, "muharrir::keybinding: keys loaded ok=false");
+    return muharrir_keys_drop(&k);
+}
+
 fn main(): i64 {
     begin();
     assert_eq(sakshi_set_emit_hook(&on_event), 0, "the suite's own hook");
@@ -299,6 +349,9 @@ fn main(): i64 {
     test_prefs();
     test_recent();
     test_selection();
+    test_progress();
+    test_clipboard();
+    test_keybinding();
     sakshi_clear_emit_hook();
     sakshi_set_level(SK_ERROR);
     return outcome();
